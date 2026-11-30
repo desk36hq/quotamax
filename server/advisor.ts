@@ -677,8 +677,24 @@ export class QuotaAdvisorService {
     };
   }
 
+  private hasExpiredDeadline(snapshot: QuotaAdvisorSnapshot, nowMs: number): boolean {
+    for (const p of snapshot.pools) {
+      if (isWindowStale(p.weekly, nowMs) || isWindowStale(p.short, nowMs)) return true;
+      for (const r of p.bankedResets ?? []) {
+        if (r.expiresAt && Date.parse(r.expiresAt) <= nowMs) return true;
+      }
+    }
+    return false;
+  }
+
   async getSnapshot(refresh = false): Promise<QuotaAdvisorSnapshot> {
-    if (!refresh && this.latest && Date.now() - Date.parse(this.latest.lastPolledAt) < 20_000) {
+    const nowMs = Date.now();
+    if (
+      !refresh &&
+      this.latest &&
+      nowMs - Date.parse(this.latest.lastPolledAt) < 20_000 &&
+      !this.hasExpiredDeadline(this.latest, nowMs)
+    ) {
       return this.latest;
     }
     return this.poll(refresh);
@@ -867,13 +883,17 @@ export class QuotaAdvisorService {
 
     try {
       const catalog = this.loadCatalog();
-      const [reports, bankedByPool]: [UsageReportEntry[], Map<string, BankedResetEntry[]>] =
-        await Promise.all([
-          this.quotaSource.fetch(refresh, this.abortController.signal),
-          this.bankedResets.getByPool(refresh, fetchStartMs),
-        ]);
+      const [reports, bankedByPool, settings]: [
+        UsageReportEntry[],
+        Map<string, BankedResetEntry[]>,
+        AdvisorSettingsValues,
+      ] = await Promise.all([
+        this.quotaSource.fetch(refresh, this.abortController.signal),
+        this.bankedResets.getByPool(refresh, fetchStartMs),
+        this.readSettings(),
+      ]);
 
-      // Use a single post-fetch clock so deadlines & staleness are evaluated at snapshot completion
+      // Use a single post-fetch clock after ALL awaits so deadlines & staleness are exact at delivery
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
 
@@ -1086,7 +1106,7 @@ export class QuotaAdvisorService {
           nowMs,
           cfg?.weeklyWindowSeconds ?? 604_800
         );
-        const limit = stats ? modelLimitFrom(stats, m) : null;
+        const limit = stats && !isWindowStale(stats, nowMs) ? modelLimitFrom(stats, m) : null;
         if (limit) modelLimits.set(m, limit);
       }
 
@@ -1103,7 +1123,6 @@ export class QuotaAdvisorService {
           .sort((a, b) => b.totalScore - a.totalScore);
       }
 
-      const settings = await this.readSettings();
       const hasAaKey = Boolean(resolveAaApiKey(settings));
 
       const snapshot: QuotaAdvisorSnapshot = {

@@ -362,14 +362,17 @@ const strictClaude = parseClaudeResetCredits(
       grants: [
         { id: "b1", resets_left: 1, ends_at: isoIn(10), clears: ["mystery"] },
         { id: "b2", resets_left: 1, ends_at: isoIn(10), clears: ["five_hour", "mystery"] },
+        { id: "b3", resets_left: 1, ends_at: isoIn(10), clears: ["five_hour", "weekly_model_fable"] },
         { id: "ok1", resets_left: 1, ends_at: isoIn(10), clears: ["five_hour", "seven_day"] },
+        { id: "ok2", resets_left: 1, ends_at: isoIn(10), clears: ["weekly_model_fable"] },
       ],
     },
   },
   nowMs
 );
-assert.equal(strictClaude.length, 1);
-assert.equal(strictClaude[0]!.kind, "full");
+assert.equal(strictClaude.length, 2, "full + fable-only accepted; mixed five_hour+fable and unknown clears rejected");
+assert.equal(strictClaude.find((r) => r.kind === "full")?.count, 1);
+assert.equal(strictClaude.find((r) => r.kind === "fable")?.count, 1);
 
 // L5) Fable scarce weekly headroom (6% left) suppresses Fable boost; 95%/6h holds; ±1s at 3m both hold
 const fableScarceWeekly = computeResetAdvice(
@@ -404,7 +407,7 @@ const fableRestores = computeResetAdvice(
 );
 assert.equal(fableRestores.advice?.entryId, "fb1", "100%-blocked service restoration outranks 95%-used weekly");
 
-// L8) Advisor stale co-window agreement + 84.25% rounding sum to 100.0
+// L8) Advisor stale co-window + stale Fable penalty skipped + 84.25% rounding + slow readSettings & cached expiry
 const staleSource: QuotaSource = {
   name: "stale-test",
   displayName: "stale-test",
@@ -421,11 +424,27 @@ const staleSource: QuotaSource = {
           ],
         },
       },
+      {
+        sourceId: "claude",
+        report: {
+          status: "available",
+          planLabel: "Max",
+          windows: [
+            { id: "weekly", label: "Weekly", usedPct: 20, resetsAt: new Date(Date.now() + 120 * 3_600_000).toISOString(), durationSeconds: 604_800 },
+            { id: "five_hour", label: "5h", usedPct: 10, resetsAt: new Date(Date.now() + 4 * 3_600_000).toISOString(), durationSeconds: 18_000 },
+            { id: "weekly_model_fable", label: "Fable", usedPct: 100, resetsAt: new Date(Date.now() - 3_600_000).toISOString(), durationSeconds: 604_800 },
+          ],
+        },
+      },
     ];
   },
 };
+let settingsDelayMs = 0;
 const staleSvc = new QuotaAdvisorService({
-  readSettings: async () => ({ aaApiKey: "", recalibrateOnSync: false }),
+  readSettings: async () => {
+    if (settingsDelayMs > 0) await new Promise((r) => setTimeout(r, settingsDelayMs));
+    return { aaApiKey: "", recalibrateOnSync: false };
+  },
   quotaSource: staleSource,
   bundledCatalog: bundled,
   dataDir: fs.mkdtempSync(path.join(tmpDir, "stale-")),
@@ -438,6 +457,40 @@ assert.equal(
   Number(((staleCodex.weekly?.usedPct ?? 0) + (staleCodex.weekly?.remainingPct ?? 0)).toFixed(1)),
   100,
   "rounded usedPct + remainingPct must sum to 100.0"
+);
+const staleFableRec = staleSnap.recommendations.frontier.find((m) => m.modelId.includes("fable"))!;
+assert.ok(staleFableRec.fitScore > 50, "stale Fable window must not apply -60 model penalty");
+
+// Credit expiring during slow readSettings() must NOT appear as pop_now, and cached getSnapshot(false) re-polls past expiry
+await staleSvc.addBankedReset({
+  pool: "codex",
+  kind: "weekly",
+  count: 1,
+  expiresAt: new Date(Date.now() + 80).toISOString(),
+});
+settingsDelayMs = 130;
+const afterSlowSettings = await staleSvc.getSnapshot(true);
+settingsDelayMs = 0;
+assert.equal(
+  afterSlowSettings.pools.find((p) => p.pool === "codex")?.bankedResets?.length ?? 0,
+  0,
+  "credit expiring during readSettings() must be pruned before snapshot delivery"
+);
+
+await staleSvc.addBankedReset({
+  pool: "codex",
+  kind: "weekly",
+  count: 1,
+  expiresAt: new Date(Date.now() + 90).toISOString(),
+});
+const cachedBefore = await staleSvc.getSnapshot(false);
+assert.equal(cachedBefore.pools.find((p) => p.pool === "codex")?.bankedResets?.length, 1);
+await new Promise((r) => setTimeout(r, 120));
+const cachedAfterExpiry = await staleSvc.getSnapshot(false);
+assert.equal(
+  cachedAfterExpiry.pools.find((p) => p.pool === "codex")?.bankedResets?.length ?? 0,
+  0,
+  "cached getSnapshot(false) must re-poll once a banked credit deadline passes"
 );
 
 // L9) Account-switch cache isolation, prolonged failure TTL, and malformed HTTP 200 rejection
@@ -464,7 +517,7 @@ try {
     return new Response(
       JSON.stringify({
         credits: [
-          { id: "c1", status: "available", reset_type: "weekly", expires_at: isoIn(1) },
+          { id: "c1", status: "available", reset_type: "weekly", expires_at: isoIn(2 / 60) },
           { id: "c2", status: "available", reset_type: "weekly", expires_at: null },
         ],
       }),
@@ -482,10 +535,11 @@ try {
   const pMal = await apiMgr.getByPool(true, t0 + 60_000);
   assert.equal(pMal.get("codex")?.length, 2, "malformed HTTP 200 preserves live cache");
 
-  // Cache hit across first cohort's expiry (1h + 1m) prunes only the expired cohort
+  // True cache hit across first cohort's 2m expiry (at +3m, inside 5m TTL) prunes ONLY the expired cohort
   mode = "fail";
-  const pAfter1h = await apiMgr.getByPool(false, t0 + 10 * 60_000);
-  assert.equal(pAfter1h.get("codex")?.length, 2);
+  const pAfter2m = await apiMgr.getByPool(false, t0 + 3 * 60_000);
+  assert.equal(pAfter2m.get("codex")?.length, 1, "expired 2m cohort pruned while non-expiring cohort survives");
+  assert.equal(pAfter2m.get("codex")![0]!.expiresAt, null);
 
   // Prolonged failure (> 30m) expires unverified stale fallback
   const pStale = await apiMgr.getByPool(true, t0 + 35 * 60_000);
@@ -499,10 +553,34 @@ try {
   const pAcctB = await apiMgr.getByPool(true, t0 + 37 * 60_000);
   assert.equal(pAcctB.get("codex"), undefined, "account switch invalidates previous account cache");
 
-  // Authoritative empty response clears Account B cleanly
-  mode = "empty";
-  const pEmpty = await apiMgr.getByPool(true, t0 + 38 * 60_000);
-  assert.equal(pEmpty.get("codex"), undefined);
+  // Concurrent in-flight account switch: hold Account A's fetch open, switch to B, release A -> B gets nothing from A!
+  process.env.CODEX_HOME = codexHomeA;
+  let releaseA!: () => void;
+  const gateA = new Promise<void>((r) => {
+    releaseA = r;
+  });
+  globalThis.fetch = (async (_url, init) => {
+    const authHdr = (init?.headers as Record<string, string> | undefined)?.authorization ?? "";
+    if (authHdr.includes("tok-a")) {
+      await gateA;
+      return new Response(
+        JSON.stringify({
+          credits: [{ id: "ca", status: "available", reset_type: "weekly", expires_at: null }],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify({ credits: [] }), { status: 200 });
+  }) as typeof fetch;
+
+  const inflightMgr = new BankedResetManager({ dataDir: fs.mkdtempSync(path.join(tmpDir, "inflight-")) });
+  const reqA = inflightMgr.getByPool(true, t0 + 37 * 60_000);
+  process.env.CODEX_HOME = codexHomeB;
+  const reqB = inflightMgr.getByPool(true, t0 + 37 * 60_000);
+  releaseA();
+  const [resA, resB] = await Promise.all([reqA, reqB]);
+  assert.equal(resB.get("codex"), undefined, "Account B must never receive Account A's concurrent in-flight credit");
+  assert.equal(resA.get("codex"), undefined, "Superseded Account A response must not leak into current Account B state");
 } finally {
   globalThis.fetch = origFetch;
   if (origCodexHome === undefined) delete process.env.CODEX_HOME;

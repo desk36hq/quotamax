@@ -52,13 +52,7 @@ const CODEX_WEEKLY_TYPES = new Set(["weekly", "week", "weekly_reset", "secondary
 const CODEX_SHORT_TYPES = new Set(["5h", "5h_session", "five_hour", "session", "primary"]);
 const CODEX_FULL_TYPES = new Set(["full", "all", "full_reset"]);
 
-const CLAUDE_KNOWN_WEEKLY_CLEARS = new Set([
-  "seven_day",
-  "weekly",
-  "seven_day_sonnet",
-  "seven_day_opus",
-  "weekly_model_fable",
-]);
+const CLAUDE_WEEKLY_POOL_CLEARS = new Set(["seven_day", "weekly"]);
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -194,14 +188,28 @@ export function parseClaudeResetCredits(body: unknown, nowMs: number): BankedRes
     } else if (raw.type === "full") {
       kind = "full";
     } else if (Array.isArray(raw.clears) && raw.clears.length > 0) {
-      // Only map when every element is a recognized Claude clear target
+      // Only map exact, faithfully representable clear sets (never over-claim scope)
       const clears = raw.clears.filter((c): c is string => typeof c === "string" && c.length > 0);
       if (clears.length === raw.clears.length) {
-        const allKnown = clears.every((c) => c === "five_hour" || CLAUDE_KNOWN_WEEKLY_CLEARS.has(c));
+        const unique = new Set(clears);
+        const hasSession = unique.has("five_hour");
+        const hasFable = unique.has("weekly_model_fable");
+        const hasWeeklyPool = [...unique].some((c) => CLAUDE_WEEKLY_POOL_CLEARS.has(c));
+        const allKnown = [...unique].every(
+          (c) => c === "five_hour" || c === "weekly_model_fable" || CLAUDE_WEEKLY_POOL_CLEARS.has(c)
+        );
         if (allKnown) {
-          const hasSession = clears.includes("five_hour");
-          const hasWeekly = clears.some((c) => CLAUDE_KNOWN_WEEKLY_CLEARS.has(c));
-          kind = hasSession && !hasWeekly ? "5h" : hasWeekly && !hasSession ? "weekly" : "full";
+          if (hasFable && !hasSession && !hasWeeklyPool) {
+            kind = "fable";
+          } else if (hasSession && !hasWeeklyPool && !hasFable) {
+            kind = "5h";
+          } else if (hasWeeklyPool && !hasSession && !hasFable) {
+            kind = "weekly";
+          } else if (hasSession && hasWeeklyPool && !hasFable) {
+            kind = "full";
+          }
+          // Mixed combinations like ["five_hour", "weekly_model_fable"] are skipped
+          // rather than over-claimed as a full weekly reset.
         }
       }
     }
@@ -996,7 +1004,7 @@ export class BankedResetManager {
   private readonly filePath: string;
   private readonly disableApiFetch: boolean;
   private apiCache: Partial<Record<"claude" | "codex", ProviderCacheSlot>> = {};
-  private apiInflight: Promise<BankedResetEntry[]> | null = null;
+  private apiInflight: { key: string; promise: Promise<BankedResetEntry[]> } | null = null;
 
   constructor(options: BankedResetManagerOptions) {
     this.filePath = path.join(options.dataDir, "banked-resets.json");
@@ -1125,35 +1133,51 @@ export class BankedResetManager {
     if (claudeFresh && codexFresh) {
       return this.cachedApiEntries(claudeKey, codexKey, nowMs);
     }
-    if (this.apiInflight) return this.apiInflight;
-    const run = Promise.all([fetchClaudeApiResets(nowMs), fetchCodexApiResets(nowMs)])
+    const requestKey = `${claudeKey ?? ""}|${codexKey ?? ""}`;
+    if (this.apiInflight && this.apiInflight.key === requestKey) {
+      return this.apiInflight.promise;
+    }
+    const promise = Promise.all([fetchClaudeApiResets(nowMs), fetchCodexApiResets(nowMs)])
       .then(([claude, codex]) => {
-        if (claude.ok) {
-          this.apiCache.claude = {
-            accountKey: claude.accountKey,
-            fetchedAtMs: nowMs,
-            entries: claude.entries,
-          };
-        } else if (this.apiCache.claude && this.apiCache.claude.accountKey !== claude.accountKey) {
-          delete this.apiCache.claude;
+        // Re-check active account identities before publishing so a superseded
+        // in-flight request can never pollute a newly switched account's cache.
+        const currentClaudeKey = readClaudeIdentityAndToken().accountKey;
+        const currentCodexKey = readCodexIdentityAndToken().accountKey;
+
+        if (claude.accountKey === currentClaudeKey) {
+          if (claude.ok) {
+            this.apiCache.claude = {
+              accountKey: claude.accountKey,
+              fetchedAtMs: nowMs,
+              entries: claude.entries,
+            };
+          } else if (this.apiCache.claude && this.apiCache.claude.accountKey !== currentClaudeKey) {
+            delete this.apiCache.claude;
+          }
         }
-        if (codex.ok) {
-          this.apiCache.codex = {
-            accountKey: codex.accountKey,
-            fetchedAtMs: nowMs,
-            entries: codex.entries,
-          };
-        } else if (this.apiCache.codex && this.apiCache.codex.accountKey !== codex.accountKey) {
-          delete this.apiCache.codex;
+        if (codex.accountKey === currentCodexKey) {
+          if (codex.ok) {
+            this.apiCache.codex = {
+              accountKey: codex.accountKey,
+              fetchedAtMs: nowMs,
+              entries: codex.entries,
+            };
+          } else if (this.apiCache.codex && this.apiCache.codex.accountKey !== currentCodexKey) {
+            delete this.apiCache.codex;
+          }
         }
-        return this.cachedApiEntries(claude.accountKey, codex.accountKey, nowMs);
+        return this.cachedApiEntries(currentClaudeKey, currentCodexKey, nowMs);
       })
-      .catch(() => this.cachedApiEntries(claudeKey, codexKey, nowMs))
+      .catch(() => {
+        const currentClaudeKey = readClaudeIdentityAndToken().accountKey;
+        const currentCodexKey = readCodexIdentityAndToken().accountKey;
+        return this.cachedApiEntries(currentClaudeKey, currentCodexKey, nowMs);
+      })
       .finally(() => {
-        if (this.apiInflight === run) this.apiInflight = null;
+        if (this.apiInflight?.promise === promise) this.apiInflight = null;
       });
-    this.apiInflight = run;
-    return run;
+    this.apiInflight = { key: requestKey, promise };
+    return promise;
   }
 
   async getByPool(refresh = false, nowMs = Date.now()): Promise<Map<string, BankedResetEntry[]>> {
