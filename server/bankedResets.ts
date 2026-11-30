@@ -29,8 +29,11 @@ import type {
 const CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1";
 const CODEX_CREDITS_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const API_CACHE_TTL_MS = 5 * 60_000;
+const MAX_STALE_FALLBACK_MS = 30 * 60_000;
 const API_TIMEOUT_MS = 8_000;
 const HOUR_MS = 3_600_000;
+const MIN_USEFUL_REFILL_MS = 15 * 60_000;
+const MIN_POST_REFILL_CYCLE_MS = 30 * 60_000;
 const MAX_SAFE_DATE_MS = 8.64e15;
 
 interface StoredManualReset {
@@ -45,6 +48,18 @@ interface StoredManualReset {
 
 const VALID_KINDS = new Set<string>(["5h", "weekly", "full", "fable"]);
 
+const CODEX_WEEKLY_TYPES = new Set(["weekly", "week", "weekly_reset", "secondary"]);
+const CODEX_SHORT_TYPES = new Set(["5h", "5h_session", "five_hour", "session", "primary"]);
+const CODEX_FULL_TYPES = new Set(["full", "all", "full_reset"]);
+
+const CLAUDE_KNOWN_WEEKLY_CLEARS = new Set([
+  "seven_day",
+  "weekly",
+  "seven_day_sonnet",
+  "seven_day_opus",
+  "weekly_model_fable",
+]);
+
 function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
@@ -55,12 +70,12 @@ function expandHome(raw: string): string {
   return raw;
 }
 
+function hashIdentity(raw: string): string {
+  return crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
+}
+
 /**
  * Parse a timestamp (ISO string or finite epoch seconds/ms) safely within JS Date range.
- * Returns:
- *  - `{ present: false, ms: null, iso: null }` when omitted/null/blank
- *  - `{ present: true, ms: null, iso: null }` when malformed or out of Date range
- *  - `{ present: true, ms, iso }` when valid
  */
 function parseTimestampSafe(raw: unknown): { present: boolean; ms: number | null; iso: string | null } {
   if (raw === null || raw === undefined) return { present: false, ms: null, iso: null };
@@ -104,10 +119,14 @@ function kindLabel(kind: BankedResetKind): string {
   }
 }
 
-function naturalWindowName(win: WindowStats): string {
+export function naturalWindowName(win: WindowStats): string {
   if (win.id === "monthly" || win.windowHours >= 600) return "monthly";
   if (win.id.toLowerCase().includes("fable")) return "fable";
   if (win.windowHours <= 6) return "5h";
+  const lbl = win.label?.trim().toLowerCase();
+  if (lbl && lbl !== "weekly" && lbl !== "5h" && lbl !== "5-hour" && win.windowHours !== 168) {
+    return lbl;
+  }
   return "weekly";
 }
 
@@ -127,6 +146,19 @@ function formatShortDuration(hours: number | null): string {
 function formatMs(ms: number | null): string {
   if (ms == null || !Number.isFinite(ms)) return "";
   return formatShortDuration(Math.max(0, ms) / HOUR_MS);
+}
+
+/** Shared freshness check used by both advisor mode selection and reset advice. */
+export function isWindowStale(win: WindowStats | null, nowMs: number): boolean {
+  if (!win) return false;
+  if (win.resetsAt) {
+    const parsed = Date.parse(win.resetsAt);
+    if (Number.isFinite(parsed)) return parsed <= nowMs;
+  }
+  if (win.remainingHours != null && Number.isFinite(win.remainingHours)) {
+    return win.remainingHours <= 0;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -162,11 +194,15 @@ export function parseClaudeResetCredits(body: unknown, nowMs: number): BankedRes
     } else if (raw.type === "full") {
       kind = "full";
     } else if (Array.isArray(raw.clears) && raw.clears.length > 0) {
+      // Only map when every element is a recognized Claude clear target
       const clears = raw.clears.filter((c): c is string => typeof c === "string" && c.length > 0);
-      if (clears.length > 0) {
-        const hasSession = clears.includes("five_hour");
-        const hasOther = clears.some((c) => c !== "five_hour");
-        kind = hasSession && !hasOther ? "5h" : hasOther && !hasSession ? "weekly" : "full";
+      if (clears.length === raw.clears.length) {
+        const allKnown = clears.every((c) => c === "five_hour" || CLAUDE_KNOWN_WEEKLY_CLEARS.has(c));
+        if (allKnown) {
+          const hasSession = clears.includes("five_hour");
+          const hasWeekly = clears.some((c) => CLAUDE_KNOWN_WEEKLY_CLEARS.has(c));
+          kind = hasSession && !hasWeekly ? "5h" : hasWeekly && !hasSession ? "weekly" : "full";
+        }
       }
     }
     if (!kind) continue; // unknown scope -> do not invent one
@@ -211,16 +247,17 @@ export function parseCodexResetCredits(body: unknown, nowMs: number): BankedRese
     if (exp.present && exp.ms === null) continue; // malformed or out-of-range expiry -> skip row
     if (exp.ms !== null && exp.ms <= nowMs) continue; // already expired
 
-    const rt = typeof raw.reset_type === "string" ? raw.reset_type.trim().toLowerCase() : "";
+    if (typeof raw.reset_type !== "string") continue;
+    const rt = raw.reset_type.trim().toLowerCase();
     let kind: BankedResetKind | null = null;
-    if (!rt || rt.includes("weekly") || rt.includes("week") || rt.includes("secondary")) {
+    if (CODEX_WEEKLY_TYPES.has(rt)) {
       kind = "weekly";
-    } else if (rt.includes("5h") || rt.includes("session") || rt.includes("primary")) {
+    } else if (CODEX_SHORT_TYPES.has(rt)) {
       kind = "5h";
-    } else if (rt.includes("full") || rt.includes("all")) {
+    } else if (CODEX_FULL_TYPES.has(rt)) {
       kind = "full";
     }
-    if (!kind) continue; // unknown reset_type -> skip instead of inventing scope
+    if (!kind) continue; // unknown or missing reset_type -> skip instead of inventing scope
 
     const key = `${kind}|${exp.iso ?? "none"}`;
     const prev = grouped.get(key);
@@ -306,9 +343,9 @@ function isHardBlocked(win: WindowStats | null, nowMs: number): boolean {
 
 function waitLimitMsFor(win: WindowStats): number {
   const isShort = win.windowHours <= 6;
-  const nearlyExhausted = win.usedPct >= 95;
-  if (isShort) return (nearlyExhausted ? 0.5 : 1.5) * HOUR_MS;
-  return (nearlyExhausted ? 2 : 12) * HOUR_MS;
+  const exhausted = win.usedPct >= 98;
+  if (isShort) return (exhausted ? 0.5 : 1.5) * HOUR_MS;
+  return (exhausted ? 2 : 12) * HOUR_MS;
 }
 
 interface EvaluatedCandidate {
@@ -320,7 +357,6 @@ interface EvaluatedCandidate {
 
 function evaluateSingleCredit(
   entry: BankedResetEntry,
-  kindCount: number,
   weekly: WindowStats | null,
   short: WindowStats | null,
   fableWindow: WindowStats | null,
@@ -333,7 +369,8 @@ function evaluateSingleCredit(
   const expMs = exp.ms;
   const expText = formatMs(expMs);
   const kindWord = entry.kind === "5h" ? "5h" : entry.kind;
-  const plural = kindCount === 1 ? "reset" : "resets";
+  const cohortCount = entry.count;
+  const plural = cohortCount === 1 ? "reset" : "resets";
 
   // ── Full credit: evaluates weekly and short separately ──
   if (entry.kind === "full") {
@@ -352,7 +389,7 @@ function evaluateSingleCredit(
           advice: {
             action: "hold",
             severity: "info",
-            headline: `${kindCount} banked full ${plural} ready`,
+            headline: `${cohortCount} banked full ${plural} ready`,
             detail: `${stale ? "Quota reading stale — refresh before redeeming" : "Quota usage unavailable"}${expText ? ` · expires in ${expText}` : ""}`,
             entryId: entry.id,
           },
@@ -367,12 +404,17 @@ function evaluateSingleCredit(
     if (wLive) covered.push({ win: wLive, remMs: wInfo.ms });
     if (sLive) covered.push({ win: sLive, remMs: sInfo.ms });
 
+    const hardBlocked = covered.filter((c) => isHardBlocked(c.win, nowMs));
     const highWindows = covered.filter((c) => c.win.usedPct >= 85);
+
     if (highWindows.length > 0) {
-      // Natural reset only clears ALL high/blocked windows once the latest one refills
-      const allHaveRem = highWindows.every((c) => c.remMs != null);
+      // When any window is actually blocking work (100% used), evaluate natural unblock
+      // strictly from the blocking windows — don't let an 85%-used 80h window override
+      // an imminent 3m refill of the sole exhausted window!
+      const bindingSet = hardBlocked.length > 0 ? hardBlocked : highWindows;
+      const allHaveRem = bindingSet.every((c) => c.remMs != null);
       const latestBlocker = allHaveRem
-        ? highWindows.reduce((a, b) => ((b.remMs ?? 0) > (a.remMs ?? 0) ? b : a))
+        ? bindingSet.reduce((a, b) => ((b.remMs ?? 0) > (a.remMs ?? 0) ? b : a))
         : null;
       const latestMs = latestBlocker?.remMs ?? null;
       const waitLimit = latestBlocker ? waitLimitMsFor(latestBlocker.win) : 0;
@@ -383,14 +425,16 @@ function evaluateSingleCredit(
         const postResetHrs = postResetMs != null ? postResetMs / HOUR_MS : null;
         const urgentAfter = postResetHrs != null && postResetHrs <= 24;
         const pushAfter = postResetHrs != null && postResetHrs <= 48;
+        const tightGap = postResetMs != null && postResetMs < MIN_POST_REFILL_CYCLE_MS;
         const regText = formatMs(latestMs);
         const winName = naturalWindowName(latestBlocker.win);
-        const anyHardBlocked = highWindows.some((c) => isHardBlocked(c.win, nowMs));
+        const anyHardBlocked = hardBlocked.length > 0;
         const detail = pushAfter
-          ? postResetHrs != null && postResetHrs < 0.5
+          ? tightGap
             ? `Wait ${regText} for ${winName} refill (banked full reset expires ${formatMs(postResetMs)} after refill)`
             : `Wait ${regText} for ${winName} refill — ${formatMs(postResetMs)} after refill before full reset expires (${expText})`
           : `Wait ${regText} for free ${winName} refill — save banked full reset for next cycle${expText ? ` (exp ${expText})` : ""}`;
+        const canHammerNow = pushAfter && !anyHardBlocked && !tightGap && latestBlocker.win.remainingPct >= 5;
         return {
           entry,
           expMs,
@@ -403,15 +447,15 @@ function evaluateSingleCredit(
               detail,
               entryId: entry.id,
             },
-            forceHammer: pushAfter && !anyHardBlocked && (postResetHrs ?? 0) >= 0.5 && latestBlocker.win.remainingPct >= 5,
-            urgencyBoost: urgentAfter ? 28 : pushAfter ? 22 : 0,
-            boostScope: pushAfter && !anyHardBlocked && (postResetHrs ?? 0) >= 0.5 ? "pool" : "none",
+            forceHammer: canHammerNow,
+            urgencyBoost: canHammerNow ? (urgentAfter ? 28 : 22) : 0,
+            boostScope: canHammerNow ? "pool" : "none",
           },
         };
       }
 
-      // Exact equality with very short shared deadline (< 15m): no meaningful time gained
-      if (latestBlocker && expMs != null && latestMs != null && expMs === latestMs && latestMs <= 15 * 60_000) {
+      // Near/exact expiry with very short shared deadline (<= 15m): no meaningful time gained
+      if (latestBlocker && expMs != null && latestMs != null && expMs <= latestMs && latestMs <= MIN_USEFUL_REFILL_MS) {
         return {
           entry,
           expMs,
@@ -420,7 +464,7 @@ function evaluateSingleCredit(
             advice: {
               action: "hold",
               severity: "info",
-              headline: `Full reset expires with ${naturalWindowName(latestBlocker.win)} refill (${formatMs(latestMs)})`,
+              headline: `Full reset expires before ${naturalWindowName(latestBlocker.win)} refill (${formatMs(latestMs)})`,
               detail: `Too little time left before natural refill to gain from popping now`,
               entryId: entry.id,
             },
@@ -431,7 +475,8 @@ function evaluateSingleCredit(
         };
       }
 
-      const anyExhausted = highWindows.some((c) => c.win.usedPct >= 95);
+      const anyHard = hardBlocked.length > 0;
+      const anyNearlyExhausted = highWindows.some((c) => c.win.usedPct >= 95);
       const summary = highWindows
         .map((c) => `${naturalWindowName(c.win)} ${c.win.usedPct.toFixed(0)}%`)
         .join(" · ");
@@ -443,11 +488,11 @@ function evaluateSingleCredit(
       return {
         entry,
         expMs,
-        rank: anyExhausted ? 100 : 85,
+        rank: anyHard ? 110 : anyNearlyExhausted ? 95 : 85,
         decision: {
           advice: {
             action: "pop_now",
-            severity: anyExhausted || (expMs != null && expMs <= 24 * HOUR_MS) ? "urgent" : "warning",
+            severity: anyHard || anyNearlyExhausted || (expMs != null && expMs <= 24 * HOUR_MS) ? "urgent" : "warning",
             headline: "Pop banked full reset now",
             detail,
             entryId: entry.id,
@@ -469,26 +514,33 @@ function evaluateSingleCredit(
       const boost = urgent ? 34 : expMs <= 24 * HOUR_MS ? 28 : 22;
       const shortCautious = Boolean(sLive && sLive.remainingPct <= 15);
       const naturalBeforeExpiry = primaryMs != null && expMs > primaryMs;
+      const postResetMs = naturalBeforeExpiry ? expMs - primaryMs! : null;
+      const tightGap = postResetMs != null && postResetMs < MIN_POST_REFILL_CYCLE_MS;
       const winName = naturalWindowName(primary);
+      const canHammer = !shortCautious && !tightGap;
       return {
         entry,
         expMs,
-        rank: urgent ? 70 : 60,
+        rank: tightGap ? 45 : urgent ? 70 : 60,
         decision: {
           advice: {
-            action: "burn_before_expiry",
+            action: tightGap ? "hold" : "burn_before_expiry",
             severity: urgent ? "urgent" : "warning",
-            headline: naturalBeforeExpiry
-              ? `Burn ${remPct.toFixed(0)}% before natural ${winName} reset (${formatMs(primaryMs)})`
-              : `Burn ${remPct.toFixed(0)}% before full reset expires (${expText})`,
-            detail: naturalBeforeExpiry
-              ? `Natural ${winName} refill in ${formatMs(primaryMs)} — ${formatMs(expMs - primaryMs!)} after refill before full reset expires (${expText})`
-              : `Use remaining quota first, then pop your banked full reset for a fresh 100%`,
+            headline: tightGap
+              ? `Full reset expires ${formatMs(postResetMs)} after ${winName} refill`
+              : naturalBeforeExpiry
+                ? `Burn ${remPct.toFixed(0)}% before natural ${winName} reset (${formatMs(primaryMs)})`
+                : `Burn ${remPct.toFixed(0)}% before full reset expires (${expText})`,
+            detail: tightGap
+              ? `Natural ${winName} refill in ${formatMs(primaryMs)} leaves only ${formatMs(postResetMs)} before full reset expires (${expText})`
+              : naturalBeforeExpiry
+                ? `Natural ${winName} refill in ${formatMs(primaryMs)} — ${formatMs(postResetMs)} after refill before full reset expires (${expText})`
+                : `Use remaining quota first, then pop your banked full reset for a fresh 100%`,
             entryId: entry.id,
           },
-          forceHammer: !shortCautious,
-          urgencyBoost: shortCautious ? 0 : boost,
-          boostScope: shortCautious ? "none" : "pool",
+          forceHammer: canHammer,
+          urgencyBoost: canHammer ? boost : 0,
+          boostScope: canHammer ? "pool" : "none",
         },
       };
     }
@@ -501,7 +553,7 @@ function evaluateSingleCredit(
         advice: {
           action: "hold",
           severity: "info",
-          headline: `${kindCount} banked full ${plural} ready`,
+          headline: `${cohortCount} banked full ${plural} ready`,
           detail: `Save until usage nears 85%+${expText ? ` · expires in ${expText}` : ""}`,
           entryId: entry.id,
         },
@@ -532,7 +584,7 @@ function evaluateSingleCredit(
         advice: {
           action: "hold",
           severity: "info",
-          headline: `${kindCount} banked ${kindWord} ${plural} ready`,
+          headline: `${cohortCount} banked ${kindWord} ${plural} ready`,
           detail: `${target && targetInfo.stale ? `${naturalWindowName(target)} reading stale — refresh before redeeming` : `${kindWord} usage unavailable`}${expText ? ` · expires in ${expText}` : ""}`,
           entryId: entry.id,
         },
@@ -543,18 +595,32 @@ function evaluateSingleCredit(
     };
   }
 
-  // Check if an uncleared co-blocking window is completely exhausted (100% used)
-  const hardBlocker = coBlockers.find((b) => isHardBlocked(b, nowMs)) ?? null;
-  if (hardBlocker) {
-    const blockerMs = windowRemainingMs(hardBlocker, nowMs).ms;
-    const blockerName = naturalWindowName(hardBlocker);
-    const blockerText = formatMs(blockerMs);
-    const survivesBlocker = expMs == null || (blockerMs != null && expMs > blockerMs);
-    const afterBlockerMs = expMs != null && blockerMs != null && expMs > blockerMs ? expMs - blockerMs : null;
+  // Evaluate ALL uncleared co-blocking windows that are completely exhausted (100% used)
+  const hardBlockers = coBlockers
+    .filter((b) => isHardBlocked(b, nowMs))
+    .map((b) => ({ win: b, remMs: windowRemainingMs(b, nowMs).ms }));
+
+  if (hardBlockers.length > 0) {
+    const knownBlockers = hardBlockers.filter((b) => b.remMs != null);
+    const unknownBlockers = hardBlockers.filter((b) => b.remMs == null);
+    const latestKnown = knownBlockers.length
+      ? knownBlockers.reduce((a, b) => (b.remMs! > a.remMs! ? b : a))
+      : null;
+    const maxKnownMs = latestKnown?.remMs ?? null;
+    const blockerNames = hardBlockers.map((b) => naturalWindowName(b.win)).join(" & ");
     const urgent = expMs != null && expMs <= 24 * HOUR_MS;
-    const detail = survivesBlocker
-      ? `Banked ${kindWord} reset won't clear ${blockerName} limit — wait${blockerText ? ` ${blockerText}` : ""} for it to clear${afterBlockerMs != null ? ` (${formatMs(afterBlockerMs)} left before expiry)` : expText ? ` (exp ${expText})` : ""}`
-      : `Banked ${kindWord} reset expires (${expText}) before ${blockerName} limit clears${blockerText ? ` (${blockerText})` : ""}`;
+
+    let detail: string;
+    if (expMs != null && maxKnownMs != null && expMs <= maxKnownMs) {
+      const latestName = naturalWindowName(latestKnown!.win);
+      detail = `Banked ${kindWord} reset expires (${expText}) before ${latestName} limit clears (${formatMs(maxKnownMs)})`;
+    } else if (unknownBlockers.length > 0) {
+      detail = `Banked ${kindWord} reset won't clear ${blockerNames} limit — refill time unknown${expText ? ` (exp ${expText})` : ""}`;
+    } else {
+      const afterBlockerMs = expMs != null && maxKnownMs != null ? expMs - maxKnownMs : null;
+      detail = `Banked ${kindWord} reset won't clear ${blockerNames} limit — wait ${formatMs(maxKnownMs)} for all blockers to clear${afterBlockerMs != null ? ` (${formatMs(afterBlockerMs)} left before expiry)` : expText ? ` (exp ${expText})` : ""}`;
+    }
+
     return {
       entry,
       expMs,
@@ -563,7 +629,7 @@ function evaluateSingleCredit(
         advice: {
           action: "hold",
           severity: urgent ? "warning" : "info",
-          headline: `Blocked by ${blockerName} limit${blockerText ? ` (${blockerText})` : ""}`,
+          headline: `Blocked by ${blockerNames} limit${maxKnownMs != null && unknownBlockers.length === 0 ? ` (${formatMs(maxKnownMs)})` : ""}`,
           detail,
           entryId: entry.id,
         },
@@ -593,14 +659,18 @@ function evaluateSingleCredit(
       const postResetHrs = postResetMs != null ? postResetMs / HOUR_MS : null;
       const urgentAfter = postResetHrs != null && postResetHrs <= 24;
       const pushAfter = postResetHrs != null && postResetHrs <= 48;
-      const tightGap = postResetHrs != null && postResetHrs < 0.5;
+      const tightGap = postResetMs != null && postResetMs < MIN_POST_REFILL_CYCLE_MS;
       const finishPrefix = remainingPct >= 5 ? `Burn last ${remainingPct.toFixed(0)}% & wait` : "Wait";
       const detail = pushAfter
         ? tightGap
           ? `Wait ${regText} for free refill (banked ${kindWord} reset expires ${formatMs(postResetMs)} after refill)`
           : `${finishPrefix} for free refill — ${formatMs(postResetMs)} after refill before banked reset expires (${expText})`
         : `${finishPrefix} for free refill — save banked ${kindWord} reset for next cycle${expText ? ` (exp ${expText})` : ""}`;
-      const canHammerNow = pushAfter && !tightGap && remainingPct >= 5 && !coBlockers.some((b) => b.remainingPct <= 15);
+      const canHammerNow =
+        pushAfter &&
+        !tightGap &&
+        remainingPct >= 5 &&
+        !coBlockers.some((b) => !isWindowStale(b, nowMs) && b.remainingPct <= 15);
       return {
         entry,
         expMs,
@@ -620,8 +690,8 @@ function evaluateSingleCredit(
       };
     }
 
-    // Exact equality with very short shared deadline (<= 15m): popping buys almost nothing
-    if (expMs != null && regMs != null && expMs === regMs && regMs <= 15 * 60_000) {
+    // Near/exact expiry with very short shared deadline (<= 15m): popping buys negligible time
+    if (expMs != null && regMs != null && expMs <= regMs && regMs <= MIN_USEFUL_REFILL_MS) {
       return {
         entry,
         expMs,
@@ -641,16 +711,17 @@ function evaluateSingleCredit(
       };
     }
 
-    const exhausted = usedPct >= 95;
+    const hard = isHardBlocked(target, nowMs);
+    const nearlyExhausted = usedPct >= 95;
     const unknownResetNote = regMs == null ? " · natural refill time unknown" : "";
     return {
       entry,
       expMs,
-      rank: exhausted ? 100 : 85,
+      rank: hard ? 110 : nearlyExhausted ? 95 : 85,
       decision: {
         advice: {
           action: "pop_now",
-          severity: exhausted || (expMs != null && expMs <= 24 * HOUR_MS) ? "urgent" : "warning",
+          severity: hard || nearlyExhausted || (expMs != null && expMs <= 24 * HOUR_MS) ? "urgent" : "warning",
           headline: `Pop banked ${kindWord} reset now`,
           detail: `${usedPct.toFixed(0)}% used — trigger reset to refill to 100%${expText ? ` (exp ${expText})` : ""}${unknownResetNote}`,
           entryId: entry.id,
@@ -667,13 +738,38 @@ function evaluateSingleCredit(
   if (expMs != null && (expMs <= 48 * HOUR_MS || expiresOnOrBefore) && remainingPct >= 15) {
     const urgent = expMs <= 12 * HOUR_MS;
     const boost = urgent ? 34 : expMs <= 24 * HOUR_MS ? 28 : 22;
-    // Bound promotion by co-blocker headroom (e.g., don't HAMMER a 5h credit when weekly is < 20% left)
-    const weeklyConstrained = entry.kind === "5h" && weekly != null && weekly.remainingPct < 20;
-    const shortConstrained = entry.kind !== "5h" && short != null && short.remainingPct <= 15;
-    const canHammer = !weeklyConstrained && !shortConstrained;
+    // Bound promotion by shared/co-blocker headroom (applies to 5h AND fable against scarce weekly!)
+    const weeklyConstrained =
+      (entry.kind === "5h" || entry.kind === "fable") &&
+      weekly != null &&
+      !isWindowStale(weekly, nowMs) &&
+      weekly.remainingPct < 20;
+    const shortConstrained =
+      entry.kind !== "5h" && short != null && !isWindowStale(short, nowMs) && short.remainingPct <= 15;
 
     if (naturalBeforeExpiry && regMs != null) {
       const postResetMs = expMs - regMs;
+      const tightGap = postResetMs < MIN_POST_REFILL_CYCLE_MS;
+      const canHammer = !weeklyConstrained && !shortConstrained && !tightGap;
+      if (tightGap) {
+        return {
+          entry,
+          expMs,
+          rank: 45,
+          decision: {
+            advice: {
+              action: "hold",
+              severity: urgent ? "warning" : "info",
+              headline: `Banked ${kindWord} reset expires ${formatMs(postResetMs)} after ${winName} refill`,
+              detail: `Natural ${winName} refill in ${regText} leaves only ${formatMs(postResetMs)} before banked reset expires (${expText})`,
+              entryId: entry.id,
+            },
+            forceHammer: false,
+            urgencyBoost: 0,
+            boostScope: "none",
+          },
+        };
+      }
       return {
         entry,
         expMs,
@@ -693,6 +789,7 @@ function evaluateSingleCredit(
       };
     }
 
+    const canHammer = !weeklyConstrained && !shortConstrained;
     return {
       entry,
       expMs,
@@ -721,7 +818,7 @@ function evaluateSingleCredit(
       advice: {
         action: "hold",
         severity: "info",
-        headline: `${kindCount} banked ${kindWord} ${plural} ready`,
+        headline: `${cohortCount} banked ${kindWord} ${plural} ready`,
         detail: `Save until usage nears 85%+${expText ? ` · expires in ${expText}` : ""}`,
         entryId: entry.id,
       },
@@ -743,24 +840,9 @@ export function computeResetAdvice(
     return { advice: null, forceHammer: false, urgencyBoost: 0, boostScope: "none" };
   }
 
-  // Count live credits per kind so routine hold headlines never miscount mixed kinds
-  const countByKind = new Map<BankedResetKind, number>();
-  for (const r of resets) {
-    if (r.count <= 0) continue;
-    if (entryExpiryMs(r, nowMs).expired) continue;
-    countByKind.set(r.kind, (countByKind.get(r.kind) ?? 0) + r.count);
-  }
-
   const candidates: EvaluatedCandidate[] = [];
   for (const entry of resets) {
-    const evaluated = evaluateSingleCredit(
-      entry,
-      countByKind.get(entry.kind) ?? entry.count,
-      weekly,
-      short,
-      fableWindow,
-      nowMs
-    );
+    const evaluated = evaluateSingleCredit(entry, weekly, short, fableWindow, nowMs);
     if (evaluated) candidates.push(evaluated);
   }
 
@@ -803,56 +885,86 @@ async function fetchJsonResult(url: string, headers: Record<string, string>): Pr
   }
 }
 
-async function fetchClaudeApiResets(nowMs: number): Promise<{ ok: boolean; entries: BankedResetEntry[] }> {
-  if (process.platform === "darwin") return { ok: true, entries: [] };
+interface ProviderFetchOutcome {
+  ok: boolean;
+  accountKey: string | null;
+  entries: BankedResetEntry[];
+}
+
+function readClaudeIdentityAndToken(): { accountKey: string | null; token: string | null; hasFile: boolean } {
+  if (process.platform === "darwin") return { accountKey: null, token: null, hasFile: false };
   const claudeDir = process.env.CLAUDE_CONFIG_DIR?.trim()
     ? expandHome(process.env.CLAUDE_CONFIG_DIR.trim())
     : path.join(os.homedir(), ".claude");
+  const credsPath = path.join(claudeDir, ".credentials.json");
+  if (!fs.existsSync(credsPath)) return { accountKey: null, token: null, hasFile: false };
   try {
-    const credsPath = path.join(claudeDir, ".credentials.json");
-    if (!fs.existsSync(credsPath)) return { ok: true, entries: [] };
     const raw = fs.readFileSync(credsPath, "utf8");
     const creds = JSON.parse(raw) as { claudeAiOauth?: { accessToken?: string } };
-    const token = creds.claudeAiOauth?.accessToken?.trim();
-    if (!token) return { ok: true, entries: [] };
-    const res = await fetchJsonResult(CLAUDE_USAGE_URL, {
-      authorization: `Bearer ${token}`,
-      "anthropic-beta": "oauth-2025-04-20",
-      "user-agent": "claude-cli/2.1.0 (external, cli)",
-      accept: "application/json",
-    });
-    if (!res.ok) return { ok: false, entries: [] };
-    return { ok: true, entries: parseClaudeResetCredits(res.data, nowMs) };
+    const token = creds.claudeAiOauth?.accessToken?.trim() || null;
+    return { accountKey: token ? hashIdentity(`claude:${token}`) : null, token, hasFile: true };
   } catch {
-    return { ok: false, entries: [] };
+    return { accountKey: null, token: null, hasFile: true };
   }
 }
 
-async function fetchCodexApiResets(nowMs: number): Promise<{ ok: boolean; entries: BankedResetEntry[] }> {
+function readCodexIdentityAndToken(): {
+  accountKey: string | null;
+  token: string | null;
+  accountId: string | null;
+  hasFile: boolean;
+} {
   const codexDir = process.env.CODEX_HOME?.trim()
     ? expandHome(process.env.CODEX_HOME.trim())
     : path.join(os.homedir(), ".codex");
+  const authPath = path.join(codexDir, "auth.json");
+  if (!fs.existsSync(authPath)) return { accountKey: null, token: null, accountId: null, hasFile: false };
   try {
-    const authPath = path.join(codexDir, "auth.json");
-    if (!fs.existsSync(authPath)) return { ok: true, entries: [] };
     const raw = fs.readFileSync(authPath, "utf8");
     const auth = JSON.parse(raw) as {
       tokens?: { access_token?: string; account_id?: string };
     };
-    const token = auth.tokens?.access_token?.trim();
-    if (!token) return { ok: true, entries: [] };
-    const headers: Record<string, string> = {
-      authorization: `Bearer ${token}`,
-      accept: "application/json",
-    };
-    const accountId = auth.tokens?.account_id?.trim();
-    if (accountId) headers["ChatGPT-Account-Id"] = accountId;
-    const res = await fetchJsonResult(CODEX_CREDITS_URL, headers);
-    if (!res.ok) return { ok: false, entries: [] };
-    return { ok: true, entries: parseCodexResetCredits(res.data, nowMs) };
+    const token = auth.tokens?.access_token?.trim() || null;
+    const accountId = auth.tokens?.account_id?.trim() || null;
+    const idSeed = accountId ? `codex:acct:${accountId}` : token ? `codex:tok:${token}` : null;
+    return { accountKey: idSeed ? hashIdentity(idSeed) : null, token, accountId, hasFile: true };
   } catch {
-    return { ok: false, entries: [] };
+    return { accountKey: null, token: null, accountId: null, hasFile: true };
   }
+}
+
+async function fetchClaudeApiResets(nowMs: number): Promise<ProviderFetchOutcome> {
+  const { accountKey, token, hasFile } = readClaudeIdentityAndToken();
+  if (!hasFile || !token) return { ok: true, accountKey, entries: [] };
+  const res = await fetchJsonResult(CLAUDE_USAGE_URL, {
+    authorization: `Bearer ${token}`,
+    "anthropic-beta": "oauth-2025-04-20",
+    "user-agent": "claude-cli/2.1.0 (external, cli)",
+    accept: "application/json",
+  });
+  if (!res.ok) return { ok: false, accountKey, entries: [] };
+  // Validate response envelope before treating empty credits as authoritative
+  if (!isObj(res.data) || !("cedar_ember" in res.data || "five_hour" in res.data || "seven_day" in res.data)) {
+    return { ok: false, accountKey, entries: [] };
+  }
+  return { ok: true, accountKey, entries: parseClaudeResetCredits(res.data, nowMs) };
+}
+
+async function fetchCodexApiResets(nowMs: number): Promise<ProviderFetchOutcome> {
+  const { accountKey, token, accountId, hasFile } = readCodexIdentityAndToken();
+  if (!hasFile || !token) return { ok: true, accountKey, entries: [] };
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${token}`,
+    accept: "application/json",
+  };
+  if (accountId) headers["ChatGPT-Account-Id"] = accountId;
+  const res = await fetchJsonResult(CODEX_CREDITS_URL, headers);
+  if (!res.ok) return { ok: false, accountKey, entries: [] };
+  // Validate response envelope before treating empty credits as authoritative
+  if (!isObj(res.data) || !Array.isArray(res.data.credits)) {
+    return { ok: false, accountKey, entries: [] };
+  }
+  return { ok: true, accountKey, entries: parseCodexResetCredits(res.data, nowMs) };
 }
 
 function writeFileAtomically(filePath: string, content: string): void {
@@ -869,6 +981,7 @@ export interface BankedResetManagerOptions {
 }
 
 interface ProviderCacheSlot {
+  accountKey: string | null;
   fetchedAtMs: number;
   entries: BankedResetEntry[];
 }
@@ -961,34 +1074,81 @@ export class BankedResetManager {
     return true;
   }
 
-  private cachedApiEntries(nowMs: number): BankedResetEntry[] {
+  private readProviderSlot(
+    provider: "claude" | "codex",
+    expectedAccountKey: string | null,
+    nowMs: number
+  ): BankedResetEntry[] {
+    const slot = this.apiCache[provider];
+    if (!slot) return [];
+    // Account switch -> invalidate immediately; never attribute credits to another account
+    if (slot.accountKey !== expectedAccountKey) {
+      delete this.apiCache[provider];
+      return [];
+    }
+    // Bound how long unverified cached inventory can survive repeated fetch failures
+    if (nowMs - slot.fetchedAtMs > MAX_STALE_FALLBACK_MS) {
+      delete this.apiCache[provider];
+      return [];
+    }
+    return filterLiveEntries(slot.entries, nowMs);
+  }
+
+  private cachedApiEntries(
+    claudeKey: string | null,
+    codexKey: string | null,
+    nowMs: number
+  ): BankedResetEntry[] {
     return [
-      ...filterLiveEntries(this.apiCache.claude?.entries ?? [], nowMs),
-      ...filterLiveEntries(this.apiCache.codex?.entries ?? [], nowMs),
+      ...this.readProviderSlot("claude", claudeKey, nowMs),
+      ...this.readProviderSlot("codex", codexKey, nowMs),
     ];
   }
 
   private async readApiResets(refresh: boolean, nowMs: number): Promise<BankedResetEntry[]> {
     if (this.disableApiFetch) return [];
+    const claudeKey = readClaudeIdentityAndToken().accountKey;
+    const codexKey = readCodexIdentityAndToken().accountKey;
+
+    // Invalidate immediately if account identity changed since last fetch
+    if (this.apiCache.claude && this.apiCache.claude.accountKey !== claudeKey) {
+      delete this.apiCache.claude;
+    }
+    if (this.apiCache.codex && this.apiCache.codex.accountKey !== codexKey) {
+      delete this.apiCache.codex;
+    }
+
     const claudeFresh =
       !refresh && this.apiCache.claude && nowMs - this.apiCache.claude.fetchedAtMs < API_CACHE_TTL_MS;
     const codexFresh =
       !refresh && this.apiCache.codex && nowMs - this.apiCache.codex.fetchedAtMs < API_CACHE_TTL_MS;
     if (claudeFresh && codexFresh) {
-      return this.cachedApiEntries(nowMs);
+      return this.cachedApiEntries(claudeKey, codexKey, nowMs);
     }
     if (this.apiInflight) return this.apiInflight;
     const run = Promise.all([fetchClaudeApiResets(nowMs), fetchCodexApiResets(nowMs)])
       .then(([claude, codex]) => {
         if (claude.ok) {
-          this.apiCache.claude = { fetchedAtMs: nowMs, entries: claude.entries };
+          this.apiCache.claude = {
+            accountKey: claude.accountKey,
+            fetchedAtMs: nowMs,
+            entries: claude.entries,
+          };
+        } else if (this.apiCache.claude && this.apiCache.claude.accountKey !== claude.accountKey) {
+          delete this.apiCache.claude;
         }
         if (codex.ok) {
-          this.apiCache.codex = { fetchedAtMs: nowMs, entries: codex.entries };
+          this.apiCache.codex = {
+            accountKey: codex.accountKey,
+            fetchedAtMs: nowMs,
+            entries: codex.entries,
+          };
+        } else if (this.apiCache.codex && this.apiCache.codex.accountKey !== codex.accountKey) {
+          delete this.apiCache.codex;
         }
-        return this.cachedApiEntries(nowMs);
+        return this.cachedApiEntries(claude.accountKey, codex.accountKey, nowMs);
       })
-      .catch(() => this.cachedApiEntries(nowMs))
+      .catch(() => this.cachedApiEntries(claudeKey, codexKey, nowMs))
       .finally(() => {
         if (this.apiInflight === run) this.apiInflight = null;
       });

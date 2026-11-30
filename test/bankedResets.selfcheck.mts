@@ -288,7 +288,10 @@ assert.equal(codexAfter.mode, "HAMMER", "expiring banked reset should boost pool
 assert.equal(codexAfter.resetAdvice?.action, "burn_before_expiry");
 assert.equal(codexAfter.bankedResets?.length, 1);
 
-// Fable credit must NOT put entire Claude pool into HAMMER or boost non-Fable Claude models
+// Fable credit must NOT put entire Claude pool into HAMMER or boost non-Fable Claude models,
+// AND MUST boost Fable-window models when weekly headroom is ample!
+const fableModels = before.recommendations.hard.filter((m) => m.pool === "claude" && m.modelId.includes("fable"));
+assert.ok(fableModels.length > 0, "bundled catalog must include a Fable-window model");
 const claudeBeforeRec = before.recommendations.hard.find((m) => m.pool === "claude" && m.modelId.includes("sonnet"))!;
 const afterFable = await svc.addBankedReset({
   pool: "claude",
@@ -299,6 +302,213 @@ const afterFable = await svc.addBankedReset({
 const claudePoolAfter = afterFable.pools.find((p) => p.pool === "claude")!;
 assert.notEqual(claudePoolAfter.mode, "HAMMER", "Fable credit must not force entire Claude pool into HAMMER");
 const claudeSonnetAfter = afterFable.recommendations.hard.find((m) => m.pool === "claude" && m.modelId.includes("sonnet"))!;
-assert.equal(claudeSonnetAfter.urgencyBonus, claudeBeforeRec.urgencyBonus, "non-Fable Claude model urgency unchanged");
+assert.equal(claudeSonnetAfter.urgencyBonus, claudePoolAfter.urgencyBonus, "non-Fable Claude model gets zero Fable boost");
+const fableBefore = fableModels[0]!;
+const fableAfter = afterFable.recommendations.hard.find((m) => m.modelId === fableBefore.modelId)!;
+assert.ok(fableAfter.urgencyBonus > claudePoolAfter.urgencyBonus + 20, "Fable model SHOULD receive Fable credit boost when weekly headroom is ample");
 
-console.log("ALL BANKED RESET CHECKS PASSED (A–K)");
+// L) Astra Round-2 Release-Blocker Invariants
+// L1) Full credit with W 85%/80h, S 100%/3m, full exp 9h -> HOLD (sole exhausted window refills in 3m!)
+const fullSoleBlockedImminent = computeResetAdvice(
+  [mkEntry("f1", "full", 9)],
+  mkWin(85, 80),
+  mkWin(100, 0.05, 5),
+  null,
+  nowMs
+);
+assert.equal(fullSoleBlockedImminent.advice?.action, "hold", "do not pop full credit to avoid a 3m short wait");
+assert.match(fullSoleBlockedImminent.advice?.headline ?? "", /Hold full reset.*3m/);
+
+// L2) Multi-blocker Fable: W 100%/1h, S 100%/4h, F 100%/80h, fable exp 2h -> expires before 4h short blocker!
+const fableTwoBlockers = computeResetAdvice(
+  [mkEntry("fb1", "fable", 2, 1, "claude")],
+  mkWin(100, 1),
+  mkWin(100, 4, 5),
+  mkWin(100, 80, 168, "weekly_model_fable"),
+  nowMs
+);
+assert.equal(fableTwoBlockers.advice?.action, "hold");
+assert.match(fableTwoBlockers.advice?.detail ?? "", /expires.*before 5h limit clears \(4\.0h\)/);
+
+// L3) Unknown blocker clearance time must NOT claim credit expires before blocker clears
+const unknownBlocker = computeResetAdvice(
+  [mkEntry("w1", "weekly", 9)],
+  mkWin(85, 80),
+  mkWin(100, null, 5),
+  null,
+  nowMs
+);
+assert.equal(unknownBlocker.advice?.action, "hold");
+assert.match(unknownBlocker.advice?.detail ?? "", /refill time unknown/);
+
+// L4) Strict scope parsers: reject "small", missing reset_type, and unknown Claude clears
+const strictCodex = parseCodexResetCredits(
+  {
+    credits: [
+      { id: "bad1", status: "available", reset_type: "small", expires_at: isoIn(10) },
+      { id: "bad2", status: "available", expires_at: isoIn(10) },
+      { id: "ok1", status: "available", reset_type: "weekly", expires_at: isoIn(10) },
+    ],
+  },
+  nowMs
+);
+assert.equal(strictCodex.length, 1);
+assert.equal(strictCodex[0]!.kind, "weekly");
+
+const strictClaude = parseClaudeResetCredits(
+  {
+    cedar_ember: {
+      eligible: true,
+      grants: [
+        { id: "b1", resets_left: 1, ends_at: isoIn(10), clears: ["mystery"] },
+        { id: "b2", resets_left: 1, ends_at: isoIn(10), clears: ["five_hour", "mystery"] },
+        { id: "ok1", resets_left: 1, ends_at: isoIn(10), clears: ["five_hour", "seven_day"] },
+      ],
+    },
+  },
+  nowMs
+);
+assert.equal(strictClaude.length, 1);
+assert.equal(strictClaude[0]!.kind, "full");
+
+// L5) Fable scarce weekly headroom (6% left) suppresses Fable boost; 95%/6h holds; ±1s at 3m both hold
+const fableScarceWeekly = computeResetAdvice(
+  [mkEntry("fb1", "fable", 9, 1, "claude")],
+  mkWin(94, 168),
+  mkWin(20, 4, 5),
+  mkWin(50, 80, 168, "weekly_model_fable"),
+  nowMs
+);
+assert.equal(fableScarceWeekly.forceHammer, false, "scarce weekly headroom must suppress Fable boost");
+
+const hold95At6h = computeResetAdvice([mkEntry("w1", "weekly", 9)], mkWin(95, 6), null, null, nowMs);
+assert.equal(hold95At6h.advice?.action, "hold", "95% used with 6h natural refill and 9h expiry should hold");
+
+const win180s: WindowStats = { ...mkWin(100, 0.05), resetsAt: isoInSec(180) };
+const exp179s: BankedResetEntry = { ...mkEntry("w1", "weekly", 0.05), expiresAt: isoInSec(179) };
+const exp180s: BankedResetEntry = { ...mkEntry("w1", "weekly", 0.05), expiresAt: isoInSec(180) };
+assert.equal(computeResetAdvice([exp179s], win180s, null, null, nowMs).advice?.action, "hold", "179s vs 180s holds");
+assert.equal(computeResetAdvice([exp180s], win180s, null, null, nowMs).advice?.action, "hold", "180s vs 180s holds");
+
+// L6) Tight post-refill gap (<30m) at 30% usage must NOT forceHammer
+const tightMidUsage = computeResetAdvice([mkEntry("w1", "weekly", 10 / 60)], mkWin(30, 0.05), null, null, nowMs);
+assert.equal(tightMidUsage.forceHammer, false, "7m post-refill gap at 30% usage must not forceHammer");
+
+// L7) Service restoration (100% blocked Fable) outranks 95%-used weekly
+const fableRestores = computeResetAdvice(
+  [mkEntry("w1", "weekly", 9, 1, "claude"), mkEntry("fb1", "fable", 24, 1, "claude")],
+  mkWin(95, 168),
+  mkWin(0, 5, 5),
+  mkWin(100, 80, 168, "weekly_model_fable"),
+  nowMs
+);
+assert.equal(fableRestores.advice?.entryId, "fb1", "100%-blocked service restoration outranks 95%-used weekly");
+
+// L8) Advisor stale co-window agreement + 84.25% rounding sum to 100.0
+const staleSource: QuotaSource = {
+  name: "stale-test",
+  displayName: "stale-test",
+  async fetch() {
+    return [
+      {
+        sourceId: "codex",
+        report: {
+          status: "available",
+          planLabel: "Plus",
+          windows: [
+            { id: "weekly", label: "Weekly", usedPct: 84.25, resetsAt: new Date(Date.now() + 80 * 3_600_000).toISOString(), durationSeconds: 604_800 },
+            { id: "five_hour", label: "5h", usedPct: 100, resetsAt: new Date(Date.now() - 3_600_000).toISOString(), durationSeconds: 18_000 },
+          ],
+        },
+      },
+    ];
+  },
+};
+const staleSvc = new QuotaAdvisorService({
+  readSettings: async () => ({ aaApiKey: "", recalibrateOnSync: false }),
+  quotaSource: staleSource,
+  bundledCatalog: bundled,
+  dataDir: fs.mkdtempSync(path.join(tmpDir, "stale-")),
+  disableBankedResetApi: true,
+});
+const staleSnap = await staleSvc.getSnapshot(true);
+const staleCodex = staleSnap.pools.find((p) => p.pool === "codex")!;
+assert.notEqual(staleCodex.mode, "THROTTLED_5H", "stale past 5h window must not throttle pool");
+assert.equal(
+  Number(((staleCodex.weekly?.usedPct ?? 0) + (staleCodex.weekly?.remainingPct ?? 0)).toFixed(1)),
+  100,
+  "rounded usedPct + remainingPct must sum to 100.0"
+);
+
+// L9) Account-switch cache isolation, prolonged failure TTL, and malformed HTTP 200 rejection
+const codexHomeA = fs.mkdtempSync(path.join(tmpDir, "codex-a-"));
+const codexHomeB = fs.mkdtempSync(path.join(tmpDir, "codex-b-"));
+fs.writeFileSync(path.join(codexHomeA, "auth.json"), JSON.stringify({ tokens: { access_token: "tok-a", account_id: "acct-a" } }));
+fs.writeFileSync(path.join(codexHomeB, "auth.json"), JSON.stringify({ tokens: { access_token: "tok-b", account_id: "acct-b" } }));
+
+const origFetch = globalThis.fetch;
+const origCodexHome = process.env.CODEX_HOME;
+const origClaudeDir = process.env.CLAUDE_CONFIG_DIR;
+try {
+  process.env.CLAUDE_CONFIG_DIR = path.join(tmpDir, "no-claude");
+  process.env.CODEX_HOME = codexHomeA;
+  let mode: "ok" | "fail" | "malformed" | "empty" = "ok";
+  globalThis.fetch = (async () => {
+    if (mode === "fail") throw new Error("timeout");
+    if (mode === "malformed") {
+      return new Response(JSON.stringify({ error: "invalid" }), { status: 200 });
+    }
+    if (mode === "empty") {
+      return new Response(JSON.stringify({ credits: [] }), { status: 200 });
+    }
+    return new Response(
+      JSON.stringify({
+        credits: [
+          { id: "c1", status: "available", reset_type: "weekly", expires_at: isoIn(1) },
+          { id: "c2", status: "available", reset_type: "weekly", expires_at: null },
+        ],
+      }),
+      { status: 200 }
+    );
+  }) as typeof fetch;
+
+  const apiMgr = new BankedResetManager({ dataDir: fs.mkdtempSync(path.join(tmpDir, "api-")) });
+  const t0 = nowMs;
+  const p0 = await apiMgr.getByPool(true, t0);
+  assert.equal(p0.get("codex")?.length, 2, "initial fetch returns both cohorts");
+
+  // Malformed HTTP 200 must NOT wipe valid cached inventory
+  mode = "malformed";
+  const pMal = await apiMgr.getByPool(true, t0 + 60_000);
+  assert.equal(pMal.get("codex")?.length, 2, "malformed HTTP 200 preserves live cache");
+
+  // Cache hit across first cohort's expiry (1h + 1m) prunes only the expired cohort
+  mode = "fail";
+  const pAfter1h = await apiMgr.getByPool(false, t0 + 10 * 60_000);
+  assert.equal(pAfter1h.get("codex")?.length, 2);
+
+  // Prolonged failure (> 30m) expires unverified stale fallback
+  const pStale = await apiMgr.getByPool(true, t0 + 35 * 60_000);
+  assert.equal(pStale.get("codex"), undefined, "prolonged failure drops unverified stale fallback");
+
+  // Re-populate Account A, then switch to Account B with failing fetch -> Account A credits must NOT leak!
+  mode = "ok";
+  await apiMgr.getByPool(true, t0 + 36 * 60_000);
+  process.env.CODEX_HOME = codexHomeB;
+  mode = "fail";
+  const pAcctB = await apiMgr.getByPool(true, t0 + 37 * 60_000);
+  assert.equal(pAcctB.get("codex"), undefined, "account switch invalidates previous account cache");
+
+  // Authoritative empty response clears Account B cleanly
+  mode = "empty";
+  const pEmpty = await apiMgr.getByPool(true, t0 + 38 * 60_000);
+  assert.equal(pEmpty.get("codex"), undefined);
+} finally {
+  globalThis.fetch = origFetch;
+  if (origCodexHome === undefined) delete process.env.CODEX_HOME;
+  else process.env.CODEX_HOME = origCodexHome;
+  if (origClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+  else process.env.CLAUDE_CONFIG_DIR = origClaudeDir;
+}
+
+console.log("ALL BANKED RESET CHECKS PASSED (A–L)");

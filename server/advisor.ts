@@ -16,7 +16,7 @@ import type {
   TaskTier,
   WindowStats,
 } from "../shared/types";
-import { BankedResetManager, computeResetAdvice } from "./bankedResets";
+import { BankedResetManager, computeResetAdvice, isWindowStale } from "./bankedResets";
 import type { QuotaSource, UsageReportEntry, UsageWindowRaw } from "./quotaSource";
 
 const AA_ENDPOINTS = [
@@ -259,9 +259,10 @@ function parseWindow(
   const hasUsed = typeof win.usedPct === "number" && Number.isFinite(win.usedPct);
   const hasRem = typeof win.remainingPct === "number" && Number.isFinite(win.remainingPct);
   if (!hasUsed && !hasRem) return null;
-  // Normalize from one canonical percentage into [0, 100] so usedPct + remainingPct === 100
-  const usedPct = clamp(hasUsed ? win.usedPct! : 100 - win.remainingPct!, 0, 100);
-  const remainingPct = clamp(100 - usedPct, 0, 100);
+  // Normalize from one canonical percentage into [0, 100] and round once so usedPct + remainingPct === 100
+  const rawUsed = clamp(hasUsed ? win.usedPct! : 100 - win.remainingPct!, 0, 100);
+  const usedPct = Number(rawUsed.toFixed(1));
+  const remainingPct = Number((100 - usedPct).toFixed(1));
   const durationSec = win.durationSeconds || fallbackDurationSec;
   const windowHours = durationSec / 3600;
   const parsedReset = win.resetsAt ? Date.parse(win.resetsAt) : NaN;
@@ -862,21 +863,32 @@ export class QuotaAdvisorService {
 
   private async computeSnapshot(refresh: boolean): Promise<QuotaAdvisorSnapshot> {
     const seq = ++this.pollSeq;
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
+    const fetchStartMs = Date.now();
 
     try {
       const catalog = this.loadCatalog();
       const [reports, bankedByPool]: [UsageReportEntry[], Map<string, BankedResetEntry[]>] =
         await Promise.all([
           this.quotaSource.fetch(refresh, this.abortController.signal),
-          this.bankedResets.getByPool(refresh, nowMs),
+          this.bankedResets.getByPool(refresh, fetchStartMs),
         ]);
+
+      // Use a single post-fetch clock so deadlines & staleness are evaluated at snapshot completion
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
 
       const rawWindowsByPool = new Map<string, UsageWindowRaw[]>();
       const fableBoostByPool = new Map<string, number>();
       const pools: PoolStatus[] = Object.entries(catalog.pools).map(([poolKey, cfg]) => {
-        const poolBanked = bankedByPool.get(poolKey) ?? [];
+        // Re-prune any banked credit that expired while the async fetch was in flight
+        const poolBanked = (bankedByPool.get(poolKey) ?? [])
+          .filter((e) => !e.expiresAt || Date.parse(e.expiresAt) > nowMs)
+          .map((e) => ({
+            ...e,
+            remainingHours: e.expiresAt
+              ? Number(Math.max(0, (Date.parse(e.expiresAt) - nowMs) / 3_600_000).toFixed(2))
+              : e.remainingHours,
+          }));
         const entry = findPoolEntry(reports, cfg);
         if (!entry || entry.defaultEnabled === false || entry.report?.status !== "available") {
           const { advice } = computeResetAdvice(poolBanked, null, null, null, nowMs);
@@ -944,7 +956,9 @@ export class QuotaAdvisorService {
             mode: "UNTRACKED",
             urgencyBonus: -999,
             shortCaution: false,
-            reason: "No quota windows reported",
+            reason: fableWin
+              ? "Pool weekly/5h windows missing (Fable limit reported)"
+              : "No quota windows reported",
             weekly: null,
             short: null,
             burn,
@@ -954,10 +968,17 @@ export class QuotaAdvisorService {
         }
 
         const primary = weekly || short!;
+        const primaryStale = isWindowStale(primary, nowMs);
+        const shortStale = isWindowStale(short, nowMs);
         const pace = primary.pace ?? 1.0;
         const remPct = primary.remainingPct;
         const remHrs = primary.remainingHours;
         const remText = remHrs != null ? formatDuration(remHrs) : "unknown";
+        const shortRemText = short?.remainingHours != null ? formatDuration(short.remainingHours) : "unknown";
+        const primaryName =
+          primary.id === "monthly" || primary.windowHours >= 600
+            ? "Monthly"
+            : primary.label || "Weekly";
 
         let mode: BurnMode = "BALANCED";
         let urgencyBonus = 0;
@@ -965,14 +986,18 @@ export class QuotaAdvisorService {
         let shortActiveBonus = 0;
         let reason = "";
 
-        if (short && short.remainingPct <= 5) {
+        if (short && !shortStale && short.remainingPct <= 5) {
           mode = "THROTTLED_5H";
           urgencyBonus = -60;
-          reason = `5h window nearly exhausted (${short.remainingPct}% left; resets in ${formatDuration(short.remainingHours)})`;
+          reason = `5h window nearly exhausted (${short.remainingPct}% left; resets in ${shortRemText})`;
+        } else if (primaryStale) {
+          mode = "BALANCED";
+          urgencyBonus = 0;
+          reason = `${primaryName} quota reading stale — refresh pending`;
         } else if (remPct <= 5) {
           mode = "EXHAUSTED";
           urgencyBonus = -60;
-          reason = `Weekly quota nearly exhausted (${remPct}% left; resets in ${remText})`;
+          reason = `${primaryName} quota nearly exhausted (${remPct}% left; resets in ${remText})`;
         } else if (
           remPct >= 15 &&
           (pace >= 2.0 || (remHrs != null && remHrs > 0 && remHrs <= 12 && remPct >= 25))
@@ -994,11 +1019,12 @@ export class QuotaAdvisorService {
           reason = `Burning ahead of pace (${primary.usedPct}% used with ${remText} left, ${pace.toFixed(2)}x)`;
         }
 
-        if (short && short.remainingPct > 5 && short.remainingPct <= 15) {
+        if (short && !shortStale && short.remainingPct > 5 && short.remainingPct <= 15) {
           shortCaution = true;
           reason += `; 5h caution (${short.remainingPct}% left)`;
         } else if (
           short &&
+          !shortStale &&
           short.usedPct > 0 &&
           short.remainingPct >= 40 &&
           short.remainingHours != null &&
@@ -1016,7 +1042,7 @@ export class QuotaAdvisorService {
           boostScope,
         } = computeResetAdvice(poolBanked, weekly, short, fableWin, nowMs);
 
-        if (forceHammer && mode !== "THROTTLED_5H" && mode !== "EXHAUSTED") {
+        if (forceHammer && !primaryStale && mode !== "THROTTLED_5H" && mode !== "EXHAUSTED") {
           if (boostScope === "pool") {
             mode = "HAMMER";
             urgencyBonus = Math.max(urgencyBonus, urgencyBoost);
@@ -1098,14 +1124,15 @@ export class QuotaAdvisorService {
       }
       return snapshot;
     } catch (err) {
+      const errIso = new Date().toISOString();
       const rawMsg = err instanceof Error ? err.message : String(err);
       const msg =
         rawMsg.split(/\r?\n/)[0]?.slice(0, 200) || `Failed to read ${this.quotaSource.displayName}`;
       const fallback: QuotaAdvisorSnapshot = this.latest
-        ? { ...this.latest, lastPolledAt: nowIso, error: msg }
+        ? { ...this.latest, lastPolledAt: errIso, error: msg }
         : {
-            generatedAt: nowIso,
-            lastPolledAt: nowIso,
+            generatedAt: errIso,
+            lastPolledAt: errIso,
             pollIntervalMs: POLL_INTERVAL_MS,
             catalogUpdatedAt: "-",
             hasAaKey: false,
