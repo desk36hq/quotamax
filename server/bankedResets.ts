@@ -260,12 +260,51 @@ export function computeResetAdvice(
   const usedPct = relevantWindow?.usedPct ?? 0;
   const remainingPct = relevantWindow?.remainingPct ?? 100 - usedPct;
   const regularResetHrs = relevantWindow?.remainingHours ?? null;
+  const windowHrs = relevantWindow?.windowHours ?? (soonest.kind === "5h" ? 5 : 168);
   const expHrs = soonest.remainingHours;
   const expText = expHrs != null ? formatShortDuration(expHrs) : "";
+  const regText = regularResetHrs != null ? formatShortDuration(regularResetHrs) : "";
   const kindWord = soonest.kind === "5h" ? "5h" : soonest.kind;
 
-  // Case A: Pool is >= 85% used -> optimal moment to pop the banked reset!
+  // Natural reset arrives before the banked reset expires?
+  const naturalResetBeforeExpiry =
+    regularResetHrs != null && (expHrs == null || expHrs > regularResetHrs);
+  // Popping a banked reset right before a free natural reset wastes the credit when the
+  // banked reset survives past the natural refill.
+  const isShortWindow = windowHrs <= 6;
+  const naturalResetSoonLimit = isShortWindow
+    ? usedPct >= 98
+      ? 0.5
+      : 1.5
+    : usedPct >= 98
+      ? 2
+      : 12;
+  const naturalResetImminent =
+    naturalResetBeforeExpiry && regularResetHrs != null && regularResetHrs <= naturalResetSoonLimit;
+
+  // Case A: Pool is >= 85% used -> pop now UNLESS a free natural reset is imminent and
+  // the banked reset survives past it.
   if (relevantWindow && usedPct >= 85) {
+    if (naturalResetImminent) {
+      const postResetHrs = expHrs != null && regularResetHrs != null ? expHrs - regularResetHrs : null;
+      const urgentAfterReset = postResetHrs != null && postResetHrs <= 24;
+      const pushAfterReset = postResetHrs != null && postResetHrs <= 48;
+      const finishPrefix = remainingPct >= 5 ? `Burn last ${remainingPct.toFixed(0)}% & wait` : "Wait";
+      const detail = pushAfterReset
+        ? `${finishPrefix} for free refill, then hammer before banked reset expires (${expText})`
+        : `${finishPrefix} for free refill — save banked ${kindWord} reset for next cycle${expText ? ` (exp ${expText})` : ""}`;
+      return {
+        advice: {
+          action: "hold",
+          severity: urgentAfterReset ? "warning" : "info",
+          headline: `Hold reset — natural ${kindWord} reset in ${regText}`,
+          detail,
+        },
+        forceHammer: pushAfterReset && remainingPct >= 5,
+        urgencyBoost: urgentAfterReset ? 28 : pushAfterReset ? 22 : 0,
+      };
+    }
+
     return {
       advice: {
         action: "pop_now",
@@ -284,6 +323,18 @@ export function computeResetAdvice(
   if (expHrs != null && (expHrs <= 48 || expiresBeforeRegular) && remainingPct >= 15) {
     const urgent = expHrs <= 12;
     const boost = urgent ? 34 : expHrs <= 24 ? 28 : 22;
+    if (naturalResetBeforeExpiry && regularResetHrs != null) {
+      return {
+        advice: {
+          action: "burn_before_expiry",
+          severity: urgent ? "urgent" : "warning",
+          headline: `Burn ${remainingPct.toFixed(0)}% before natural reset (${regText})`,
+          detail: `Natural ${kindWord} refill in ${regText} — then hammer & pop banked reset before it expires (${expText})`,
+        },
+        forceHammer: true,
+        urgencyBoost: boost,
+      };
+    }
     return {
       advice: {
         action: "burn_before_expiry",

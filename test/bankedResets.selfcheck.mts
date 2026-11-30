@@ -84,6 +84,46 @@ const hold = computeResetAdvice(
 assert.equal(hold.advice?.action, "hold");
 assert.equal(hold.forceHammer, false);
 
+// C2) Natural reset guard: do NOT recommend pop_now right before a natural refill when banked reset survives past it
+const nearNatural = computeResetAdvice(
+  [{ ...codexResets[0]!, remainingHours: 9, expiresAt: isoIn(9) }],
+  mkWin(85, 0.05), // 3m until natural weekly reset
+  null
+);
+assert.equal(nearNatural.advice?.action, "hold", "must hold reset when natural reset is 3m away and banked expiry is 9h");
+assert.equal(nearNatural.advice?.severity, "warning");
+assert.match(nearNatural.advice?.headline ?? "", /Hold reset.*3m/);
+assert.match(nearNatural.advice?.detail ?? "", /15%.*9\.0h/);
+assert.equal(nearNatural.forceHammer, true, "still hammer remaining 15% before natural reset");
+
+// C3) Exhausted right before natural reset (15m away, banked expires in 9h) -> hold & wait for free refill
+const exhaustedNearNatural = computeResetAdvice(
+  [{ ...codexResets[0]!, remainingHours: 9, expiresAt: isoIn(9) }],
+  mkWin(100, 0.25),
+  null
+);
+assert.equal(exhaustedNearNatural.advice?.action, "hold");
+assert.equal(exhaustedNearNatural.forceHammer, false);
+
+// C4) Banked reset expires BEFORE imminent natural reset (exp 2h, natural reset 4h) -> pop_now still applies
+const expiresBeforeImminentNatural = computeResetAdvice(
+  [{ ...codexResets[0]!, remainingHours: 2, expiresAt: isoIn(2) }],
+  mkWin(90, 4),
+  null
+);
+assert.equal(expiresBeforeImminentNatural.advice?.action, "pop_now", "pop when banked reset dies before natural reset");
+
+// C5) Mid-usage with natural reset arriving before banked expiry -> burn before natural reset, then hammer next cycle
+const burnBeforeNatural = computeResetAdvice(
+  [{ ...codexResets[0]!, remainingHours: 20, expiresAt: isoIn(20) }],
+  mkWin(60, 2),
+  null
+);
+assert.equal(burnBeforeNatural.advice?.action, "burn_before_expiry");
+assert.equal(burnBeforeNatural.forceHammer, true);
+assert.match(burnBeforeNatural.advice?.headline ?? "", /before natural reset \(2\.0h\)/);
+assert.match(burnBeforeNatural.advice?.detail ?? "", /20\.0h/);
+
 // D) Manual store: add, persist, consume (decrement & remove), auto-prune expired
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "qa-banked-"));
 process.on("exit", () => fs.rmSync(tmpDir, { recursive: true, force: true }));
