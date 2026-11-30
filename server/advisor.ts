@@ -259,25 +259,31 @@ function parseWindow(
   const hasUsed = typeof win.usedPct === "number" && Number.isFinite(win.usedPct);
   const hasRem = typeof win.remainingPct === "number" && Number.isFinite(win.remainingPct);
   if (!hasUsed && !hasRem) return null;
-  const usedPct = hasUsed ? win.usedPct! : 100 - win.remainingPct!;
-  const remainingPct = hasRem ? win.remainingPct! : 100 - usedPct;
+  // Normalize from one canonical percentage into [0, 100] so usedPct + remainingPct === 100
+  const usedPct = clamp(hasUsed ? win.usedPct! : 100 - win.remainingPct!, 0, 100);
+  const remainingPct = clamp(100 - usedPct, 0, 100);
   const durationSec = win.durationSeconds || fallbackDurationSec;
   const windowHours = durationSec / 3600;
   const parsedReset = win.resetsAt ? Date.parse(win.resetsAt) : NaN;
   const resetsAtMs = Number.isFinite(parsedReset) ? parsedReset : null;
-  const remainingHours = resetsAtMs != null ? Math.max(0.05, (resetsAtMs - nowMs) / 3_600_000) : null;
+  const isStale = resetsAtMs != null && resetsAtMs <= nowMs;
+  const rawRemainingHours =
+    resetsAtMs != null ? (isStale ? 0 : (resetsAtMs - nowMs) / 3_600_000) : null;
+  // Floor only inside rate arithmetic (never for stale/past resets or deadline ordering)
+  const rateHours =
+    rawRemainingHours != null && !isStale ? Math.max(0.05, rawRemainingHours) : null;
   const timeRemainingFrac =
-    remainingHours != null ? clamp(remainingHours / windowHours, 0.001, 1.0) : null;
+    rateHours != null ? clamp(rateHours / windowHours, 0.001, 1.0) : null;
   const quotaRemainingFrac = clamp(remainingPct / 100, 0, 1);
   const pace = timeRemainingFrac != null ? quotaRemainingFrac / timeRemainingFrac : null;
-  const requiredPctPerHr = remainingHours != null ? remainingPct / remainingHours : null;
+  const requiredPctPerHr = rateHours != null ? remainingPct / rateHours : null;
   return {
     id: win.id,
     label: win.label || win.id,
     usedPct: Number(usedPct.toFixed(1)),
     remainingPct: Number(remainingPct.toFixed(1)),
     resetsAt: win.resetsAt || null,
-    remainingHours: remainingHours != null ? Number(remainingHours.toFixed(2)) : null,
+    remainingHours: rawRemainingHours != null ? Number(rawRemainingHours.toFixed(2)) : null,
     windowHours: Number(windowHours.toFixed(1)),
     pace: pace != null ? Number(pace.toFixed(2)) : null,
     requiredPctPerHr: requiredPctPerHr != null ? Number(requiredPctPerHr.toFixed(2)) : null,
@@ -454,7 +460,8 @@ function scoreModelForTask(
   model: CatalogModel,
   poolState: PoolStatus,
   task: TaskTier,
-  modelLimit?: ModelLimit
+  modelLimit?: ModelLimit,
+  modelUrgencyBonus = 0
 ): ModelRecommendation {
   const iq = 0.45 * model.intelligence + 0.55 * model.coding;
   const eff = model.efficiency;
@@ -525,7 +532,8 @@ function scoreModelForTask(
   }
 
   const fitScore = wIq * iq + wEff * eff + penalty + hammerUpgradeBonus;
-  const totalScore = fitScore + poolState.urgencyBonus;
+  const effectiveUrgency = poolState.urgencyBonus + modelUrgencyBonus;
+  const totalScore = fitScore + effectiveUrgency;
 
   let thinkingKey =
     mode === "HAMMER"
@@ -555,7 +563,7 @@ function scoreModelForTask(
     quotaCost: model.quotaCost,
     recommendedThinking,
     fitScore: Number(fitScore.toFixed(1)),
-    urgencyBonus: poolState.urgencyBonus,
+    urgencyBonus: Number(effectiveUrgency.toFixed(2)),
     totalScore: Number(totalScore.toFixed(1)),
     notes: modelLimit ? `${modelLimit.note}. ${model.notes}` : model.notes,
   };
@@ -866,11 +874,12 @@ export class QuotaAdvisorService {
         ]);
 
       const rawWindowsByPool = new Map<string, UsageWindowRaw[]>();
+      const fableBoostByPool = new Map<string, number>();
       const pools: PoolStatus[] = Object.entries(catalog.pools).map(([poolKey, cfg]) => {
         const poolBanked = bankedByPool.get(poolKey) ?? [];
         const entry = findPoolEntry(reports, cfg);
         if (!entry || entry.defaultEnabled === false || entry.report?.status !== "available") {
-          const { advice } = computeResetAdvice(poolBanked, null, null);
+          const { advice } = computeResetAdvice(poolBanked, null, null, null, nowMs);
           return {
             pool: poolKey,
             label: cfg.label,
@@ -912,12 +921,20 @@ export class QuotaAdvisorService {
           nowMs,
           18_000
         );
+        const fableWin =
+          poolKey === "claude"
+            ? parseWindow(
+                pickWindow(windows, ["weekly_model_fable"]),
+                nowMs,
+                cfg.weeklyWindowSeconds ?? 604_800
+              )
+            : null;
 
         const samples = this.recordSample(poolKey, nowMs, short, weekly);
         const burn = estimateBurn(samples, nowMs, short, weekly);
 
         if (!weekly && !short) {
-          const { advice } = computeResetAdvice(poolBanked, null, null);
+          const { advice } = computeResetAdvice(poolBanked, null, null, fableWin, nowMs);
           return {
             pool: poolKey,
             label: cfg.label,
@@ -939,7 +956,8 @@ export class QuotaAdvisorService {
         const primary = weekly || short!;
         const pace = primary.pace ?? 1.0;
         const remPct = primary.remainingPct;
-        const remHrs = primary.remainingHours ?? primary.windowHours;
+        const remHrs = primary.remainingHours;
+        const remText = remHrs != null ? formatDuration(remHrs) : "unknown";
 
         let mode: BurnMode = "BALANCED";
         let urgencyBonus = 0;
@@ -954,23 +972,26 @@ export class QuotaAdvisorService {
         } else if (remPct <= 5) {
           mode = "EXHAUSTED";
           urgencyBonus = -60;
-          reason = `Weekly quota nearly exhausted (${remPct}% left; resets in ${formatDuration(remHrs)})`;
-        } else if (remPct >= 15 && (pace >= 2.0 || (remHrs <= 12 && remPct >= 25))) {
+          reason = `Weekly quota nearly exhausted (${remPct}% left; resets in ${remText})`;
+        } else if (
+          remPct >= 15 &&
+          (pace >= 2.0 || (remHrs != null && remHrs > 0 && remHrs <= 12 && remPct >= 25))
+        ) {
           mode = "HAMMER";
           urgencyBonus = 24 + Math.min(18, Math.log2(Math.max(1, pace)) * 5);
-          reason = `${remPct}% left with ${formatDuration(remHrs)} to reset (${pace.toFixed(1)}x ratio — use it or lose it)`;
+          reason = `${remPct}% left with ${remText} to reset (${pace.toFixed(1)}x ratio — use it or lose it)`;
         } else if (remPct >= 15 && pace >= 1.25) {
           mode = "PUSH";
           urgencyBonus = 10 + Math.min(14, (pace - 1.0) * 14);
-          reason = `${remPct}% left with ${formatDuration(remHrs)} to reset (${pace.toFixed(2)}x ratio — surplus headroom)`;
+          reason = `${remPct}% left with ${remText} to reset (${pace.toFixed(2)}x ratio — surplus headroom)`;
         } else if (pace >= 0.85) {
           mode = "BALANCED";
           urgencyBonus = (pace - 1.0) * 10;
-          reason = `On pace (${remPct}% left, resets in ${formatDuration(remHrs)}, ${pace.toFixed(2)}x)`;
+          reason = `On pace (${remPct}% left, resets in ${remText}, ${pace.toFixed(2)}x)`;
         } else {
           mode = "CONSERVE";
           urgencyBonus = -10 - Math.min(14, (0.85 - pace) * 20);
-          reason = `Burning ahead of pace (${primary.usedPct}% used with ${formatDuration(remHrs)} left, ${pace.toFixed(2)}x)`;
+          reason = `Burning ahead of pace (${primary.usedPct}% used with ${remText} left, ${pace.toFixed(2)}x)`;
         }
 
         if (short && short.remainingPct > 5 && short.remainingPct <= 15) {
@@ -981,31 +1002,30 @@ export class QuotaAdvisorService {
           short.usedPct > 0 &&
           short.remainingPct >= 40 &&
           short.remainingHours != null &&
+          short.remainingHours > 0 &&
           short.remainingHours <= 2
         ) {
           shortActiveBonus = 4;
           reason += `; active 5h block resets in ${formatDuration(short.remainingHours)}`;
         }
 
-        const fableWin =
-          poolKey === "claude"
-            ? parseWindow(
-                pickWindow(windows, ["weekly_model_fable"]),
-                nowMs,
-                cfg.weeklyWindowSeconds ?? 604_800
-              )
-            : null;
         const {
           advice: resetAdvice,
           forceHammer,
           urgencyBoost,
-        } = computeResetAdvice(poolBanked, weekly, short, fableWin);
+          boostScope,
+        } = computeResetAdvice(poolBanked, weekly, short, fableWin, nowMs);
 
         if (forceHammer && mode !== "THROTTLED_5H" && mode !== "EXHAUSTED") {
-          mode = "HAMMER";
-          urgencyBonus = Math.max(urgencyBonus, urgencyBoost);
-          if (resetAdvice) {
-            reason = `${resetAdvice.headline} (${reason})`;
+          if (boostScope === "pool") {
+            mode = "HAMMER";
+            urgencyBonus = Math.max(urgencyBonus, urgencyBoost);
+            if (resetAdvice) {
+              reason = `${resetAdvice.headline} (${reason})`;
+            }
+          } else if (boostScope === "fable") {
+            // Scope Fable credit boosts strictly to Fable-window models
+            fableBoostByPool.set(poolKey, urgencyBoost);
           }
         }
 
@@ -1047,7 +1067,13 @@ export class QuotaAdvisorService {
       const recommendations = {} as Record<TaskTier, ModelRecommendation[]>;
       for (const t of VALID_TASKS) {
         recommendations[t] = eligibleModels
-          .map((m) => scoreModelForTask(m, poolMap.get(m.pool)!, t, modelLimits.get(m)))
+          .map((m) => {
+            const fableBoost =
+              m.modelWindowId && matchesWindowId("weekly_model_fable", m.modelWindowId)
+                ? (fableBoostByPool.get(m.pool) ?? 0)
+                : 0;
+            return scoreModelForTask(m, poolMap.get(m.pool)!, t, modelLimits.get(m), fableBoost);
+          })
           .sort((a, b) => b.totalScore - a.totalScore);
       }
 

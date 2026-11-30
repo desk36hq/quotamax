@@ -1462,7 +1462,8 @@ function PoolCard({
             borderTopColor: colors.border,
           }}
         >
-          {pool.resetAdvice && pool.resetAdvice.action !== "hold" ? (
+          {pool.resetAdvice &&
+          (pool.resetAdvice.action !== "hold" || pool.resetAdvice.severity !== "info") ? (
             <View
               style={{
                 paddingHorizontal: 9,

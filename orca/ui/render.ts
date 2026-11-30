@@ -324,7 +324,7 @@ function renderPool(pool: PoolStatus, poolCost: PoolCostBreakdown | undefined, c
   const banked = pool.bankedResets ?? [];
   const advice = pool.resetAdvice;
   const adviceHtml =
-    advice && advice.action !== "hold"
+    advice && (advice.action !== "hold" || advice.severity !== "info")
       ? `<div class="qm-reset-advice is-${advice.action === "pop_now" ? "ok" : advice.severity === "urgent" ? "danger" : "warn"}"><strong>${esc(advice.headline)}</strong><span>${esc(advice.detail)}</span></div>`
       : "";
   const bankedHtml = banked.length

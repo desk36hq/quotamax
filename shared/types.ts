@@ -68,6 +68,8 @@ export interface ResetAdvice {
   severity: "urgent" | "warning" | "info";
   headline: string;
   detail: string;
+  /** ID of the banked reset entry that drove this advice (when applicable). */
+  entryId?: string;
 }
 
 export interface AddBankedResetInput {
