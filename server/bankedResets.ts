@@ -1011,6 +1011,14 @@ export class BankedResetManager {
     this.disableApiFetch = Boolean(options.disableApiFetch);
   }
 
+  /** Non-sensitive fingerprint of the currently active provider account identities. */
+  getAccountIdentityKey(): string {
+    if (this.disableApiFetch) return "disabled";
+    const claudeKey = readClaudeIdentityAndToken().accountKey ?? "";
+    const codexKey = readCodexIdentityAndToken().accountKey ?? "";
+    return `${claudeKey}|${codexKey}`;
+  }
+
   private readManualRaw(): StoredManualReset[] {
     try {
       if (!fs.existsSync(this.filePath)) return [];

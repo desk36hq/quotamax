@@ -580,7 +580,9 @@ export class QuotaAdvisorService {
   private readonly fallbackCatalogPaths: string[];
   private readonly bankedResets: BankedResetManager;
   private latest: QuotaAdvisorSnapshot | null = null;
-  private inflight: Promise<QuotaAdvisorSnapshot> | null = null;
+  private latestAccountKey: string | null = null;
+  private latestNextDeadlineMs: number | null = null;
+  private inflight: { key: string; promise: Promise<QuotaAdvisorSnapshot> } | null = null;
   private syncInflight: Promise<SyncAaResult> | null = null;
   private pollSeq = 0;
   private abortController = new AbortController();
@@ -677,23 +679,16 @@ export class QuotaAdvisorService {
     };
   }
 
-  private hasExpiredDeadline(snapshot: QuotaAdvisorSnapshot, nowMs: number): boolean {
-    for (const p of snapshot.pools) {
-      if (isWindowStale(p.weekly, nowMs) || isWindowStale(p.short, nowMs)) return true;
-      for (const r of p.bankedResets ?? []) {
-        if (r.expiresAt && Date.parse(r.expiresAt) <= nowMs) return true;
-      }
-    }
-    return false;
-  }
-
   async getSnapshot(refresh = false): Promise<QuotaAdvisorSnapshot> {
     const nowMs = Date.now();
+    const accountKey = this.bankedResets.getAccountIdentityKey();
+    const deadlineCrossed = this.latestNextDeadlineMs != null && nowMs >= this.latestNextDeadlineMs;
     if (
       !refresh &&
       this.latest &&
+      this.latestAccountKey === accountKey &&
       nowMs - Date.parse(this.latest.lastPolledAt) < 20_000 &&
-      !this.hasExpiredDeadline(this.latest, nowMs)
+      !deadlineCrossed
     ) {
       return this.latest;
     }
@@ -854,12 +849,15 @@ export class QuotaAdvisorService {
   }
 
   private async poll(refresh: boolean): Promise<QuotaAdvisorSnapshot> {
-    if (this.inflight && !refresh) return this.inflight;
-    const run = this.computeSnapshot(refresh).finally(() => {
-      if (this.inflight === run) this.inflight = null;
+    const accountKey = this.bankedResets.getAccountIdentityKey();
+    if (this.inflight && !refresh && this.inflight.key === accountKey) {
+      return this.inflight.promise;
+    }
+    const promise = this.computeSnapshot(refresh, accountKey).finally(() => {
+      if (this.inflight?.promise === promise) this.inflight = null;
     });
-    this.inflight = run;
-    return run;
+    this.inflight = { key: accountKey, promise };
+    return promise;
   }
 
   private recordSample(poolKey: string, nowMs: number, shortWin: WindowStats | null, weeklyWin: WindowStats | null): PoolSample[] {
@@ -877,7 +875,45 @@ export class QuotaAdvisorService {
     return pruned;
   }
 
-  private async computeSnapshot(refresh: boolean): Promise<QuotaAdvisorSnapshot> {
+  private sanitizeFallbackSnapshot(
+    snapshot: QuotaAdvisorSnapshot,
+    errMs: number,
+    errIso: string,
+    errorMsg: string
+  ): QuotaAdvisorSnapshot {
+    const pools = snapshot.pools.map((p) => {
+      const liveBanked = (p.bankedResets ?? [])
+        .filter((r) => !r.expiresAt || Date.parse(r.expiresAt) > errMs)
+        .map((r) => ({
+          ...r,
+          remainingHours: r.expiresAt
+            ? Number(Math.max(0, (Date.parse(r.expiresAt) - errMs) / 3_600_000).toFixed(2))
+            : r.remainingHours,
+        }));
+      const hadExpiredCredit = liveBanked.length !== (p.bankedResets?.length ?? 0);
+      const windowWentStale = isWindowStale(p.weekly, errMs) || isWindowStale(p.short, errMs);
+      const resetAdvice =
+        hadExpiredCredit || windowWentStale
+          ? computeResetAdvice(liveBanked, p.weekly, p.short, null, errMs).advice
+          : p.resetAdvice;
+      return {
+        ...p,
+        bankedResets: liveBanked,
+        resetAdvice,
+      };
+    });
+    return {
+      ...snapshot,
+      lastPolledAt: errIso,
+      error: errorMsg,
+      pools,
+    };
+  }
+
+  private async computeSnapshot(
+    refresh: boolean,
+    requestedAccountKey = this.bankedResets.getAccountIdentityKey()
+  ): Promise<QuotaAdvisorSnapshot> {
     const seq = ++this.pollSeq;
     const fetchStartMs = Date.now();
 
@@ -896,6 +932,14 @@ export class QuotaAdvisorService {
       // Use a single post-fetch clock after ALL awaits so deadlines & staleness are exact at delivery
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
+      let nextDeadlineMs: number | null = null;
+      const noteDeadline = (iso: string | null | undefined) => {
+        if (!iso) return;
+        const ms = Date.parse(iso);
+        if (Number.isFinite(ms) && ms > nowMs) {
+          nextDeadlineMs = nextDeadlineMs == null ? ms : Math.min(nextDeadlineMs, ms);
+        }
+      };
 
       const rawWindowsByPool = new Map<string, UsageWindowRaw[]>();
       const fableBoostByPool = new Map<string, number>();
@@ -903,12 +947,15 @@ export class QuotaAdvisorService {
         // Re-prune any banked credit that expired while the async fetch was in flight
         const poolBanked = (bankedByPool.get(poolKey) ?? [])
           .filter((e) => !e.expiresAt || Date.parse(e.expiresAt) > nowMs)
-          .map((e) => ({
-            ...e,
-            remainingHours: e.expiresAt
-              ? Number(Math.max(0, (Date.parse(e.expiresAt) - nowMs) / 3_600_000).toFixed(2))
-              : e.remainingHours,
-          }));
+          .map((e) => {
+            noteDeadline(e.expiresAt);
+            return {
+              ...e,
+              remainingHours: e.expiresAt
+                ? Number(Math.max(0, (Date.parse(e.expiresAt) - nowMs) / 3_600_000).toFixed(2))
+                : e.remainingHours,
+            };
+          });
         const entry = findPoolEntry(reports, cfg);
         if (!entry || entry.defaultEnabled === false || entry.report?.status !== "available") {
           const { advice } = computeResetAdvice(poolBanked, null, null, null, nowMs);
@@ -961,6 +1008,9 @@ export class QuotaAdvisorService {
                 cfg.weeklyWindowSeconds ?? 604_800
               )
             : null;
+        noteDeadline(weekly?.resetsAt);
+        noteDeadline(short?.resetsAt);
+        noteDeadline(fableWin?.resetsAt);
 
         const samples = this.recordSample(poolKey, nowMs, short, weekly);
         const burn = estimateBurn(samples, nowMs, short, weekly);
@@ -1106,6 +1156,7 @@ export class QuotaAdvisorService {
           nowMs,
           cfg?.weeklyWindowSeconds ?? 604_800
         );
+        noteDeadline(stats?.resetsAt);
         const limit = stats && !isWindowStale(stats, nowMs) ? modelLimitFrom(stats, m) : null;
         if (limit) modelLimits.set(m, limit);
       }
@@ -1135,32 +1186,40 @@ export class QuotaAdvisorService {
         pools,
         recommendations,
       };
-      if (seq >= this.pollSeq) {
+      const currentAccountKey = this.bankedResets.getAccountIdentityKey();
+      if (seq >= this.pollSeq && currentAccountKey === requestedAccountKey) {
         this.latest = snapshot;
+        this.latestAccountKey = currentAccountKey;
+        this.latestNextDeadlineMs = nextDeadlineMs;
         for (const listener of this.listeners) {
           listener(snapshot);
         }
       }
       return snapshot;
     } catch (err) {
-      const errIso = new Date().toISOString();
+      const errMs = Date.now();
+      const errIso = new Date(errMs).toISOString();
       const rawMsg = err instanceof Error ? err.message : String(err);
       const msg =
         rawMsg.split(/\r?\n/)[0]?.slice(0, 200) || `Failed to read ${this.quotaSource.displayName}`;
-      const fallback: QuotaAdvisorSnapshot = this.latest
-        ? { ...this.latest, lastPolledAt: errIso, error: msg }
-        : {
-            generatedAt: errIso,
-            lastPolledAt: errIso,
-            pollIntervalMs: POLL_INTERVAL_MS,
-            catalogUpdatedAt: "-",
-            hasAaKey: false,
-            error: msg,
-            pools: [],
-            recommendations: { quick: [], standard: [], hard: [], frontier: [] },
-          };
-      if (seq >= this.pollSeq) {
+      const currentAccountKey = this.bankedResets.getAccountIdentityKey();
+      const fallback: QuotaAdvisorSnapshot =
+        this.latest && this.latestAccountKey === currentAccountKey
+          ? this.sanitizeFallbackSnapshot(this.latest, errMs, errIso, msg)
+          : {
+              generatedAt: errIso,
+              lastPolledAt: errIso,
+              pollIntervalMs: POLL_INTERVAL_MS,
+              catalogUpdatedAt: "-",
+              hasAaKey: false,
+              error: msg,
+              pools: [],
+              recommendations: { quick: [], standard: [], hard: [], frontier: [] },
+            };
+      if (seq >= this.pollSeq && currentAccountKey === requestedAccountKey) {
         this.latest = fallback;
+        this.latestAccountKey = currentAccountKey;
+        this.latestNextDeadlineMs = null;
         for (const listener of this.listeners) {
           listener(fallback);
         }

@@ -581,6 +581,106 @@ try {
   const [resA, resB] = await Promise.all([reqA, reqB]);
   assert.equal(resB.get("codex"), undefined, "Account B must never receive Account A's concurrent in-flight credit");
   assert.equal(resA.get("codex"), undefined, "Superseded Account A response must not leak into current Account B state");
+
+  // L10) Advisor-level snapshot cache: account switch, failed-refresh expiry pruning, and Fable deadline invalidation
+  process.env.CODEX_HOME = codexHomeA;
+  globalThis.fetch = (async (_url, init) => {
+    const authHdr = (init?.headers as Record<string, string> | undefined)?.authorization ?? "";
+    if (authHdr.includes("tok-a")) {
+      return new Response(
+        JSON.stringify({
+          credits: [
+            { id: "ca", status: "available", reset_type: "weekly", expires_at: new Date(Date.now() + 9 * 3_600_000).toISOString() },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify({ credits: [] }), { status: 200 });
+  }) as typeof fetch;
+
+  let failSource = false;
+  let fetchCount = 0;
+  let fableResetAt = new Date(Date.now() + 80).toISOString();
+  const advSource: QuotaSource = {
+    name: "adv-cache-test",
+    displayName: "adv-cache-test",
+    async fetch() {
+      fetchCount += 1;
+      if (failSource) throw new Error("quota source offline");
+      return [
+        {
+          sourceId: "codex",
+          report: {
+            status: "available",
+            planLabel: "Plus",
+            windows: [
+              { id: "weekly", label: "Weekly", usedPct: 92, resetsAt: new Date(Date.now() + 80 * 3_600_000).toISOString(), durationSeconds: 604_800 },
+              { id: "five_hour", label: "5h", usedPct: 10, resetsAt: new Date(Date.now() - 3_600_000).toISOString(), durationSeconds: 18_000 },
+            ],
+          },
+        },
+        {
+          sourceId: "claude",
+          report: {
+            status: "available",
+            planLabel: "Max",
+            windows: [
+              { id: "weekly", label: "Weekly", usedPct: 20, resetsAt: new Date(Date.now() + 120 * 3_600_000).toISOString(), durationSeconds: 604_800 },
+              { id: "five_hour", label: "5h", usedPct: 10, resetsAt: new Date(Date.now() + 4 * 3_600_000).toISOString(), durationSeconds: 18_000 },
+              { id: "weekly_model_fable", label: "Fable", usedPct: 100, resetsAt: fableResetAt, durationSeconds: 604_800 },
+            ],
+          },
+        },
+      ];
+    },
+  };
+
+  const advSvc = new QuotaAdvisorService({
+    readSettings: async () => ({ aaApiKey: "", recalibrateOnSync: false }),
+    quotaSource: advSource,
+    bundledCatalog: bundled,
+    dataDir: fs.mkdtempSync(path.join(tmpDir, "adv-cache-")),
+  });
+
+  // Account A sees its weekly credit + pop_now, AND Fable currently has -60 penalty
+  const snapA = await advSvc.getSnapshot(false);
+  assert.equal(snapA.pools.find((p) => p.pool === "codex")?.resetAdvice?.action, "pop_now");
+  const fablePenalized = snapA.recommendations.frontier.find((m) => m.modelId.includes("fable"))!;
+  assert.ok(fablePenalized.fitScore < 50, "active Fable exhaustion applies -60 penalty");
+
+  // Switch to Account B -> unforced getSnapshot(false) must NOT return Account A's cached credit!
+  process.env.CODEX_HOME = codexHomeB;
+  const snapB = await advSvc.getSnapshot(false);
+  assert.equal(snapB.pools.find((p) => p.pool === "codex")?.bankedResets?.length ?? 0, 0, "Advisor getSnapshot(false) must invalidate on account switch");
+  assert.equal(snapB.pools.find((p) => p.pool === "codex")?.resetAdvice, null);
+
+  // Wait past Fable's +80ms deadline -> unforced getSnapshot(false) must invalidate and drop the stale -60 penalty!
+  await new Promise((r) => setTimeout(r, 120));
+  const snapPostFable = await advSvc.getSnapshot(false);
+  const fableCleared = snapPostFable.recommendations.frontier.find((m) => m.modelId.includes("fable"))!;
+  assert.ok(fableCleared.fitScore > 80, "crossing Fable deadline invalidates cached snapshot and clears stale -60 penalty");
+
+  // Already-stale 5h window must NOT trigger infinite re-polling on subsequent cached reads
+  const countBeforeCachedRead = fetchCount;
+  await advSvc.getSnapshot(false);
+  assert.equal(fetchCount, countBeforeCachedRead, "already-stale windows must not trigger re-poll on every cached read");
+
+  // Failed refresh after a credit expires must prune expired credit & clear pop_now from fallback!
+  await advSvc.addBankedReset({
+    pool: "codex",
+    kind: "weekly",
+    count: 1,
+    expiresAt: new Date(Date.now() + 80).toISOString(),
+  });
+  const snapWithExpiring = await advSvc.getSnapshot(false);
+  assert.equal(snapWithExpiring.pools.find((p) => p.pool === "codex")?.resetAdvice?.action, "pop_now");
+  await new Promise((r) => setTimeout(r, 120));
+  failSource = true;
+  const snapFallback = await advSvc.getSnapshot(false);
+  assert.ok(snapFallback.error, "failed refresh reports error");
+  assert.equal(snapFallback.pools.find((p) => p.pool === "codex")?.bankedResets?.length ?? 0, 0, "error fallback must prune expired credit");
+  assert.equal(snapFallback.pools.find((p) => p.pool === "codex")?.resetAdvice, null, "error fallback must not keep expired pop_now");
 } finally {
   globalThis.fetch = origFetch;
   if (origCodexHome === undefined) delete process.env.CODEX_HOME;
