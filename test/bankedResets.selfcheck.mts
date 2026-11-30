@@ -697,8 +697,14 @@ try {
   unsub();
   assert.ok(subDelivered.every((n) => n === 0), "subscribe() after account switch must never deliver Account A credits");
 
-  // Crossed Fable deadline + refresh failure suppresses stale -60 Fable recommendation instead of returning stale fitScore 31.7
+  // Crossed Fable deadline + refresh failure recomputes pool advice (hold) AND drops stale -60 penalty cleanly!
   fableResetAt = new Date(Date.now() + 80).toISOString();
+  await advSvc.addBankedReset({
+    pool: "claude",
+    kind: "fable",
+    count: 1,
+    expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+  });
   const snapFreshFable = await advSvc.getSnapshot(true);
   assert.ok(
     (snapFreshFable.recommendations.frontier.find((m) => m.modelId.includes("fable"))?.fitScore ?? 100) < 50
@@ -707,10 +713,62 @@ try {
   failSource = true;
   const snapFableFail = await advSvc.getSnapshot(false);
   assert.equal(
-    snapFableFail.recommendations.frontier.find((m) => m.modelId.includes("fable")),
-    undefined,
-    "crossed Fable deadline during failed refresh suppresses stale-scored Fable recommendation"
+    snapFableFail.pools.find((p) => p.pool === "claude")?.resetAdvice?.action,
+    "hold",
+    "crossed Fable deadline on failed refresh must recompute pool advice to hold (stale)"
   );
+  assert.ok(
+    (snapFableFail.recommendations.frontier.find((m) => m.modelId.includes("fable"))?.fitScore ?? 0) > 80,
+    "crossed Fable deadline on failed refresh must clear stale -60 fitScore penalty"
+  );
+
+  // Expired weekly burn_before_expiry credit + failed refresh must ALSO drop HAMMER mode, reason, and +34 bonus!
+  failSource = false;
+  let codexUsedForBurn = 50;
+  const burnFallbackSource: QuotaSource = {
+    name: "burn-fallback-test",
+    displayName: "burn-fallback-test",
+    async fetch() {
+      if (failSource) throw new Error("offline");
+      return [
+        {
+          sourceId: "codex",
+          report: {
+            status: "available",
+            planLabel: "Plus",
+            windows: [
+              { id: "weekly", label: "Weekly", usedPct: codexUsedForBurn, resetsAt: new Date(Date.now() + 84 * 3_600_000).toISOString(), durationSeconds: 604_800 },
+              { id: "five_hour", label: "5h", usedPct: 10, resetsAt: new Date(Date.now() + 4 * 3_600_000).toISOString(), durationSeconds: 18_000 },
+            ],
+          },
+        },
+      ];
+    },
+  };
+  const burnSvc = new QuotaAdvisorService({
+    readSettings: async () => ({ aaApiKey: "", recalibrateOnSync: false }),
+    quotaSource: burnFallbackSource,
+    bundledCatalog: bundled,
+    dataDir: fs.mkdtempSync(path.join(tmpDir, "burn-fb-")),
+    disableBankedResetApi: true,
+  });
+  await burnSvc.addBankedReset({
+    pool: "codex",
+    kind: "weekly",
+    count: 1,
+    expiresAt: new Date(Date.now() + 90).toISOString(),
+  });
+  const snapHammer = await burnSvc.getSnapshot(false);
+  assert.equal(snapHammer.pools.find((p) => p.pool === "codex")?.mode, "HAMMER");
+  await new Promise((r) => setTimeout(r, 130));
+  failSource = true;
+  const snapBurnFallback = await burnSvc.getSnapshot(false);
+  const codexFb = snapBurnFallback.pools.find((p) => p.pool === "codex")!;
+  assert.equal(codexFb.mode, "BALANCED", "expired burn credit on failed refresh must drop HAMMER mode");
+  assert.equal(codexFb.resetAdvice, null);
+  assert.ok(!codexFb.reason.includes("Burn"), "expired burn credit must not remain in pool reason");
+  const codexRecFb = snapBurnFallback.recommendations.hard.find((m) => m.pool === "codex")!;
+  assert.ok(codexRecFb.urgencyBonus < 10, "expired burn credit must not retain +34 urgency bonus");
 } finally {
   globalThis.fetch = origFetch;
   if (origCodexHome === undefined) delete process.env.CODEX_HOME;
