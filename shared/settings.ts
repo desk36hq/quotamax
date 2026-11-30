@@ -1,5 +1,6 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
+import { COST_WINDOWS, PANEL_DENSITIES, SECTION_DISPLAY_MODES, TASK_TIERS } from "./types";
 
 export const advisorSettings = defineSettings({
   id: "advisor",
@@ -8,5 +9,15 @@ export const advisorSettings = defineSettings({
   schema: z.object({
     aaApiKey: z.string().default(""),
     recalibrateOnSync: z.boolean().default(true),
+    modelsSection: z.enum(SECTION_DISPLAY_MODES).default("collapsed"),
+    bankedResetsSection: z.enum(SECTION_DISPLAY_MODES).default("expanded"),
+    costsSection: z.enum(SECTION_DISPLAY_MODES).default("collapsed"),
+    showUntrackedPools: z.boolean().default(true),
+    density: z.enum(PANEL_DENSITIES).default("detailed"),
+    defaultTier: z.enum(TASK_TIERS).default("standard"),
+    defaultCostWindow: z.enum(COST_WINDOWS).default("7d"),
+    peakAware: z.boolean().default(true),
+    cacheStickThresholdK: z.number().int().min(10).max(300).default(50),
+    hiddenPools: z.array(z.string()).default([]),
   }),
 });

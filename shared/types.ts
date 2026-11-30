@@ -19,10 +19,26 @@ export type BurnMode = (typeof BURN_MODES)[number];
 export const COST_WINDOWS = ["24h", "7d", "30d"] as const;
 export type CostWindow = (typeof COST_WINDOWS)[number];
 
+export const SECTION_DISPLAY_MODES = ["expanded", "collapsed", "hidden"] as const;
+export type SectionDisplayMode = (typeof SECTION_DISPLAY_MODES)[number];
+
+export const PANEL_DENSITIES = ["detailed", "compact"] as const;
+export type PanelDensity = (typeof PANEL_DENSITIES)[number];
+
 /** The advisor's settings, whichever host stores them. */
 export interface AdvisorSettingsValues {
   aaApiKey: string;
   recalibrateOnSync: boolean;
+  modelsSection?: SectionDisplayMode;
+  bankedResetsSection?: SectionDisplayMode;
+  costsSection?: SectionDisplayMode;
+  showUntrackedPools?: boolean;
+  density?: PanelDensity;
+  defaultTier?: TaskTier;
+  defaultCostWindow?: CostWindow;
+  peakAware?: boolean;
+  cacheStickThresholdK?: number;
+  hiddenPools?: string[];
 }
 
 export interface WindowStats {
@@ -80,6 +96,39 @@ export interface AddBankedResetInput {
   note?: string;
 }
 
+export interface PeakWindowRule {
+  /** UTC days of week (0 = Sunday .. 6 = Saturday). */
+  days: number[];
+  /** Start time in UTC ("HH:MM", inclusive). */
+  startUtc: string;
+  /** End time in UTC ("HH:MM", exclusive). Supports midnight wrap when endUtc < startUtc. */
+  endUtc: string;
+}
+
+export interface PeakSchedule {
+  /** Relative burn multiplier during peak vs off-peak baseline (e.g. 2.0 for 0.5x off-peak). */
+  peakMultiplier: number;
+  /** Optional human-friendly label (e.g. "Mon–Fri 14:00–18:00 UTC+8"). */
+  windowLabel?: string;
+  windows: PeakWindowRule[];
+}
+
+export interface PoolPeakState {
+  status: "peak" | "off_peak" | "peak_soon" | "off_peak_soon";
+  /** Effective burn multiplier right now (1.0 in off-peak, peakMultiplier in peak). */
+  multiplier: number;
+  /** Peak multiplier applied during peak windows. */
+  peakMultiplier: number;
+  /** ISO timestamp of next peak/off-peak transition. */
+  nextTransitionAt: string | null;
+  /** Minutes until next transition. */
+  minutesToTransition: number | null;
+  /** Short badge label (e.g., "PEAK 2x · 1h 40m", "OFF-PEAK · 2x stretch"). */
+  badgeLabel: string;
+  /** Cache-aware stick-vs-switch guidance note. */
+  guidance: string;
+}
+
 export interface PoolStatus {
   pool: string;
   label: string;
@@ -96,6 +145,7 @@ export interface PoolStatus {
   burn: BurnRateEstimate;
   bankedResets?: BankedResetEntry[];
   resetAdvice?: ResetAdvice | null;
+  peak?: PoolPeakState | null;
 }
 
 export interface ModelRecommendation {

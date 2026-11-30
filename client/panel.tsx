@@ -3,6 +3,7 @@ import {
   type PluginWorkspacePanelProps,
   useComposers,
   useRpc,
+  useSettings,
   useSubscription,
 } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/react-native";
@@ -35,6 +36,7 @@ import {
   snapshotSubscription,
   syncAaRpc,
 } from "../shared/contract";
+import { advisorSettings } from "../shared/settings";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 
@@ -228,12 +230,21 @@ type PanelProps = Pick<PluginWorkspacePanelProps, "theme"> & {
 
 export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
   const colors = theme.colors;
+  const uiSettings = useSettings(advisorSettings);
   const fetchSnapshot = useRpc(getSnapshotRpc);
   const fetchCosts = useRpc(getCostsRpc);
   const runSyncAa = useRpc(syncAaRpc);
   const runAddBankedReset = useRpc(addBankedResetRpc);
   const runConsumeBankedReset = useRpc(consumeBankedResetRpc);
   const focusedComposers = useComposers({ focused: true });
+
+  const cfg = uiSettings.status === "ready" ? uiSettings.values : null;
+  const modelsSectionMode = cfg?.modelsSection ?? "collapsed";
+  const bankedSectionMode = cfg?.bankedResetsSection ?? "expanded";
+  const costsSectionMode = cfg?.costsSection ?? "collapsed";
+  const showUntrackedPools = cfg?.showUntrackedPools ?? true;
+  const compactMode = cfg?.density === "compact";
+  const hiddenPoolsSet = useMemo(() => new Set(cfg?.hiddenPools ?? []), [cfg?.hiddenPools]);
 
   const [snapshot, setSnapshot] = useState<QuotaAdvisorSnapshot | null>(null);
   const [addResetOpen, setAddResetOpen] = useState(false);
@@ -256,8 +267,47 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [tier, setTier] = useState<TaskTier>(() => readInitialTier(tab?.state));
   const [showAllModels, setShowAllModels] = useState(false);
+  const [modelsOpen, setModelsOpen] = useState(false);
+  const [burnOpen, setBurnOpen] = useState(true);
+  const [bankedOpen, setBankedOpen] = useState(true);
+  const [costsOpen, setCostsOpen] = useState(false);
   const [appliedKey, setAppliedKey] = useState<string | null>(null);
   const [applyFeedback, setApplyFeedback] = useState<{ kind: "ok" | "warn"; text: string } | null>(null);
+
+  // Sync collapse state & defaults when Settings change
+  const prevCfgRef = useRef<{
+    modelsSection?: string;
+    bankedResetsSection?: string;
+    costsSection?: string;
+    defaultTier?: TaskTier;
+    defaultCostWindow?: CostWindow;
+  }>({});
+  useEffect(() => {
+    if (!cfg) return;
+    const prev = prevCfgRef.current;
+    if (prev.modelsSection !== cfg.modelsSection) {
+      setModelsOpen(cfg.modelsSection === "expanded");
+    }
+    if (prev.bankedResetsSection !== cfg.bankedResetsSection) {
+      setBankedOpen(cfg.bankedResetsSection === "expanded");
+    }
+    if (prev.costsSection !== cfg.costsSection) {
+      setCostsOpen(cfg.costsSection === "expanded");
+    }
+    if (prev.defaultTier !== cfg.defaultTier) {
+      setTier(cfg.defaultTier);
+    }
+    if (prev.defaultCostWindow !== cfg.defaultCostWindow) {
+      setCostWindow(cfg.defaultCostWindow);
+    }
+    prevCfgRef.current = {
+      modelsSection: cfg.modelsSection,
+      bankedResetsSection: cfg.bankedResetsSection,
+      costsSection: cfg.costsSection,
+      defaultTier: cfg.defaultTier,
+      defaultCostWindow: cfg.defaultCostWindow,
+    };
+  }, [cfg]);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const applyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -461,17 +511,18 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
 
   const { trackedPools, untrackedPools, poolByKey } = useMemo(() => {
     const all = snapshot?.pools ?? [];
-    const tracked = all
+    const visible = all.filter((p) => !hiddenPoolsSet.has(p.pool));
+    const tracked = visible
       .filter((p) => p.tracked)
       .sort((a, b) => {
         const d = MODE_ORDER[a.mode] - MODE_ORDER[b.mode];
         if (d !== 0) return d;
         return (b.weekly?.pace ?? 0) - (a.weekly?.pace ?? 0);
       });
-    const untracked = all.filter((p) => !p.tracked);
+    const untracked = visible.filter((p) => !p.tracked);
     const map = new Map(all.map((p) => [p.pool, p]));
     return { trackedPools: tracked, untrackedPools: untracked, poolByKey: map };
-  }, [snapshot]);
+  }, [snapshot, hiddenPoolsSet]);
 
   const costByPool = useMemo(() => {
     const map = new Map<string, PoolCostBreakdown>();
@@ -623,7 +674,8 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
 
       {snapshot ? (
         <>
-          {/* Card 1: Recommended Models */}
+          {/* Card 1: Recommended Models (collapsible, respects settings) */}
+          {modelsSectionMode !== "hidden" ? (
           <View
             style={{
               backgroundColor: colors.surface1,
@@ -643,220 +695,251 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                 gap: 8,
               }}
             >
-              <Text style={{ color: colors.foreground, fontSize: 12.5, fontWeight: "700" }}>
-                Recommended Models
-              </Text>
-
-              {/* Segmented Task Switcher */}
-              <View
-                style={{
-                  flexDirection: "row",
-                  backgroundColor: colors.surface0,
-                  borderRadius: 8,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  padding: 2,
-                  gap: 2,
-                }}
+              <Pressable
+                onPress={() => setModelsOpen((v) => !v)}
+                accessibilityRole="button"
+                accessibilityLabel={modelsOpen ? "Collapse recommended models" : "Expand recommended models"}
+                style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}
               >
-                {TASK_TIERS.map((t) => {
-                  const active = t.id === tier;
-                  return (
-                    <Pressable
-                      key={t.id}
-                      onPress={() => selectTier(t.id)}
-                      style={{
-                        paddingHorizontal: 8,
-                        paddingVertical: 4,
-                        borderRadius: 6,
-                        backgroundColor: active ? colors.surface2 : "transparent",
-                      }}
-                    >
-                      <Text
-                        style={{
-                          fontSize: 11,
-                          fontWeight: active ? "700" : "500",
-                          color: active ? colors.foreground : colors.foregroundMuted,
-                        }}
-                      >
-                        {t.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </View>
-
-            {/* Apply feedback toast-like inline banner */}
-            {applyFeedback ? (
-              <View
-                style={{
-                  paddingHorizontal: 10,
-                  paddingVertical: 7,
-                  borderRadius: 8,
-                  backgroundColor:
-                    applyFeedback.kind === "ok"
-                      ? "rgba(52, 211, 153, 0.12)"
-                      : "rgba(245, 158, 11, 0.12)",
-                  borderWidth: 1,
-                  borderColor:
-                    applyFeedback.kind === "ok"
-                      ? "rgba(52, 211, 153, 0.35)"
-                      : "rgba(245, 158, 11, 0.35)",
-                }}
-              >
-                <Text
-                  style={{
-                    fontSize: 11.5,
-                    color: applyFeedback.kind === "ok" ? colors.statusSuccess : colors.statusWarning,
-                  }}
-                >
-                  {applyFeedback.text}
+                <Icon
+                  name={modelsOpen ? "ChevronDown" : "ChevronRight"}
+                  size={14}
+                  color={colors.foregroundMuted}
+                />
+                <Text style={{ color: colors.foreground, fontSize: 12.5, fontWeight: "700" }}>
+                  Recommended Models
                 </Text>
-              </View>
-            ) : null}
-
-            {/* Ranked model list */}
-            <View style={{ gap: 7 }}>
-              {visibleRecs.map((rec, idx) => {
-                const isTop = idx === 0;
-                const pool = poolByKey.get(rec.pool);
-                const mc = modeColors(rec.poolMode, colors);
-                const key = `${rec.provider}/${rec.modelId}`;
-                const justApplied = appliedKey === key;
-
-                return (
-                  <View
-                    key={key}
+                {!modelsOpen && topRec ? (
+                  <Text
+                    numberOfLines={1}
                     style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
-                      paddingHorizontal: 10,
-                      paddingVertical: 9,
-                      borderRadius: 9,
-                      backgroundColor: isTop ? colors.surface2 : colors.surface0,
-                      borderWidth: 1,
-                      borderColor: isTop ? colors.accent : colors.border,
+                      color: colors.foregroundMuted,
+                      fontSize: 11,
+                      flexShrink: 1,
                     }}
                   >
-                    <View style={{ flex: 1, gap: 3 }}>
-                      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                        <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700" }}>
-                          {idx + 1}. {rec.label}
-                        </Text>
-                        {rec.recommendedThinking ? (
-                          <View
-                            style={{
-                              paddingHorizontal: 6,
-                              paddingVertical: 1.5,
-                              borderRadius: 5,
-                              backgroundColor: colors.surface1,
-                              borderWidth: 1,
-                              borderColor: colors.border,
-                            }}
-                          >
-                            <Text style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>
-                              {rec.recommendedThinking}
-                            </Text>
-                          </View>
-                        ) : null}
-                      </View>
+                    · #1 {topRec.label}
+                  </Text>
+                ) : null}
+              </Pressable>
 
-                      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                        <Text
-                          style={{
-                            color: colors.foregroundMuted,
-                            fontSize: 11,
-                            fontFamily: monoFont(),
-                          }}
-                        >
-                          {rec.provider}
-                        </Text>
-                        <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-                          · IQ {rec.intelligence} · Eff {rec.efficiency}
-                        </Text>
-                        <Text style={{ color: mc.fg, fontSize: 11, fontWeight: "700" }}>
-                          · {modeLabel(rec.poolMode, pool?.weekly?.pace ?? null)}
-                        </Text>
-                      </View>
-                    </View>
-
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                      <Text
+              {/* Segmented Task Switcher (shown when expanded) */}
+              {modelsOpen ? (
+                <View
+                  style={{
+                    flexDirection: "row",
+                    backgroundColor: colors.surface0,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    padding: 2,
+                    gap: 2,
+                  }}
+                >
+                  {TASK_TIERS.map((t) => {
+                    const active = t.id === tier;
+                    return (
+                      <Pressable
+                        key={t.id}
+                        onPress={() => selectTier(t.id)}
                         style={{
-                          color: isTop ? colors.accent : colors.foregroundMuted,
-                          fontSize: 12,
-                          fontWeight: "700",
-                          fontFamily: monoFont(),
+                          paddingHorizontal: 8,
+                          paddingVertical: 4,
+                          borderRadius: 6,
+                          backgroundColor: active ? colors.surface2 : "transparent",
                         }}
                       >
-                        {rec.totalScore.toFixed(1)}
-                      </Text>
-
-                      <Pressable
-                        onPress={() => void handleApply(rec)}
-                        accessibilityRole="button"
-                        accessibilityLabel={`Apply ${rec.label}`}
-                        style={({ pressed }) => ({
-                          paddingHorizontal: 10,
-                          paddingVertical: 5,
-                          borderRadius: 7,
-                          borderWidth: 1,
-                          borderColor: justApplied
-                            ? colors.statusSuccess
-                            : isTop
-                              ? colors.accent
-                              : colors.border,
-                          backgroundColor: justApplied
-                            ? colors.statusSuccess
-                            : isTop
-                              ? colors.accent
-                              : pressed
-                                ? colors.surface2
-                                : colors.surface1,
-                          opacity: pressed ? 0.85 : 1,
-                        })}
-                      >
                         <Text
                           style={{
-                            fontSize: 11.5,
-                            fontWeight: "600",
-                            color: justApplied || isTop ? colors.accentForeground : colors.foreground,
+                            fontSize: 11,
+                            fontWeight: active ? "700" : "500",
+                            color: active ? colors.foreground : colors.foregroundMuted,
                           }}
                         >
-                          {justApplied ? "Applied" : "Apply"}
+                          {t.label}
                         </Text>
                       </Pressable>
-                    </View>
-                  </View>
-                );
-              })}
+                    );
+                  })}
+                </View>
+              ) : null}
             </View>
 
-            {/* Top pick rationale */}
-            {topRec && topPool ? (
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
-                <Text style={{ color: colors.foreground, fontWeight: "600" }}>Why #1: </Text>
-                {topPool.reason}. {topRec.notes}
-              </Text>
-            ) : null}
+            {modelsOpen ? (
+              <>
+                {/* Apply feedback toast-like inline banner */}
+                {applyFeedback ? (
+                  <View
+                    style={{
+                      paddingHorizontal: 10,
+                      paddingVertical: 7,
+                      borderRadius: 8,
+                      backgroundColor:
+                        applyFeedback.kind === "ok"
+                          ? "rgba(52, 211, 153, 0.12)"
+                          : "rgba(245, 158, 11, 0.12)",
+                      borderWidth: 1,
+                      borderColor:
+                        applyFeedback.kind === "ok"
+                          ? "rgba(52, 211, 153, 0.35)"
+                          : "rgba(245, 158, 11, 0.35)",
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 11.5,
+                        color: applyFeedback.kind === "ok" ? colors.statusSuccess : colors.statusWarning,
+                      }}
+                    >
+                      {applyFeedback.text}
+                    </Text>
+                  </View>
+                ) : null}
 
-            {/* Show more toggle */}
-            {recs.length > 3 ? (
-              <Pressable
-                onPress={() => setShowAllModels((v) => !v)}
-                style={{ alignSelf: "flex-start", paddingVertical: 2 }}
-              >
-                <Text style={{ color: colors.accent, fontSize: 11.5, fontWeight: "600" }}>
-                  {showAllModels ? "Show top 3" : `Show all ${recs.length} ranked models`}
-                </Text>
-              </Pressable>
+                {/* Ranked model list */}
+                <View style={{ gap: 7 }}>
+                  {visibleRecs.map((rec, idx) => {
+                    const isTop = idx === 0;
+                    const pool = poolByKey.get(rec.pool);
+                    const mc = modeColors(rec.poolMode, colors);
+                    const key = `${rec.provider}/${rec.modelId}`;
+                    const justApplied = appliedKey === key;
+
+                    return (
+                      <View
+                        key={key}
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                          paddingHorizontal: 10,
+                          paddingVertical: 9,
+                          borderRadius: 9,
+                          backgroundColor: isTop ? colors.surface2 : colors.surface0,
+                          borderWidth: 1,
+                          borderColor: isTop ? colors.accent : colors.border,
+                        }}
+                      >
+                        <View style={{ flex: 1, gap: 3 }}>
+                          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                            <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700" }}>
+                              {idx + 1}. {rec.label}
+                            </Text>
+                            {rec.recommendedThinking ? (
+                              <View
+                                style={{
+                                  paddingHorizontal: 6,
+                                  paddingVertical: 1.5,
+                                  borderRadius: 5,
+                                  backgroundColor: colors.surface1,
+                                  borderWidth: 1,
+                                  borderColor: colors.border,
+                                }}
+                              >
+                                <Text style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>
+                                  {rec.recommendedThinking}
+                                </Text>
+                              </View>
+                            ) : null}
+                          </View>
+
+                          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                            <Text
+                              style={{
+                                color: colors.foregroundMuted,
+                                fontSize: 11,
+                                fontFamily: monoFont(),
+                              }}
+                            >
+                              {rec.provider}
+                            </Text>
+                            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                              · IQ {rec.intelligence} · Eff {rec.efficiency}
+                            </Text>
+                            <Text style={{ color: mc.fg, fontSize: 11, fontWeight: "700" }}>
+                              · {modeLabel(rec.poolMode, pool?.weekly?.pace ?? null)}
+                            </Text>
+                          </View>
+                        </View>
+
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                          <Text
+                            style={{
+                              color: isTop ? colors.accent : colors.foregroundMuted,
+                              fontSize: 12,
+                              fontWeight: "700",
+                              fontFamily: monoFont(),
+                            }}
+                          >
+                            {rec.totalScore.toFixed(1)}
+                          </Text>
+
+                          <Pressable
+                            onPress={() => void handleApply(rec)}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Apply ${rec.label}`}
+                            style={({ pressed }) => ({
+                              paddingHorizontal: 10,
+                              paddingVertical: 5,
+                              borderRadius: 7,
+                              borderWidth: 1,
+                              borderColor: justApplied
+                                ? colors.statusSuccess
+                                : isTop
+                                  ? colors.accent
+                                  : colors.border,
+                              backgroundColor: justApplied
+                                ? colors.statusSuccess
+                                : isTop
+                                  ? colors.accent
+                                  : pressed
+                                    ? colors.surface2
+                                    : colors.surface1,
+                              opacity: pressed ? 0.85 : 1,
+                            })}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 11.5,
+                                fontWeight: "600",
+                                color: justApplied || isTop ? colors.accentForeground : colors.foreground,
+                              }}
+                            >
+                              {justApplied ? "Applied" : "Apply"}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+                    );
+                  })}
+                </View>
+
+                {/* Top pick rationale */}
+                {topRec && topPool ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
+                    <Text style={{ color: colors.foreground, fontWeight: "600" }}>Why #1: </Text>
+                    {topPool.reason}. {topRec.notes}
+                  </Text>
+                ) : null}
+
+                {/* Show more toggle */}
+                {recs.length > 3 ? (
+                  <Pressable
+                    onPress={() => setShowAllModels((v) => !v)}
+                    style={{ alignSelf: "flex-start", paddingVertical: 2 }}
+                  >
+                    <Text style={{ color: colors.accent, fontSize: 11.5, fontWeight: "600" }}>
+                      {showAllModels ? "Show top 3" : `Show all ${recs.length} ranked models`}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </>
             ) : null}
           </View>
+          ) : null}
 
-          {/* Card 2: Burn Pace & Resets */}
+          {/* Card 2: Burn Pace & Resets (collapsible) */}
           <View
             style={{
               backgroundColor: colors.surface1,
@@ -868,19 +951,27 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
             }}
           >
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <View style={{ flex: 1 }}>
+              <Pressable
+                onPress={() => setBurnOpen((v) => !v)}
+                accessibilityRole="button"
+                accessibilityLabel={burnOpen ? "Collapse burn pace and resets" : "Expand burn pace and resets"}
+                style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}
+              >
+                <Icon
+                  name={burnOpen ? "ChevronDown" : "ChevronRight"}
+                  size={14}
+                  color={colors.foregroundMuted}
+                />
                 <Text style={{ color: colors.foreground, fontSize: 12.5, fontWeight: "700" }}>
                   Burn Pace &amp; Resets
                 </Text>
-                <Text style={{ color: colors.foregroundMuted, fontSize: 10.5 }}>
-                  Ratio &gt; 1x = surplus · 15m burn ETA
-                </Text>
-              </View>
+              </Pressable>
               <Pressable
                 onPress={() => {
                   if (!resetPool) {
                     setResetPool(trackedPools[0]?.pool || untrackedPools[0]?.pool || "");
                   }
+                  if (!burnOpen) setBurnOpen(true);
                   setAddResetOpen((v) => !v);
                 }}
                 accessibilityRole="button"
@@ -910,7 +1001,9 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
               </Pressable>
             </View>
 
-            {addResetOpen ? (
+            {burnOpen ? (
+              <>
+                {addResetOpen ? (
               <View
                 style={{
                   backgroundColor: colors.surface0,
@@ -1125,12 +1218,14 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
               </View>
             ) : null}
 
-            {/* Prominent Banked Resets Summary Banner (when any pool has banked resets) */}
-            {(() => {
+            {/* Prominent Banked Resets Summary Banner (collapsible single inventory) */}
+            {bankedSectionMode !== "hidden"
+              ? (() => {
               const allBanked = [...trackedPools, ...untrackedPools].flatMap((p) =>
                 (p.bankedResets ?? []).map((r) => ({ pool: p, reset: r }))
               );
               if (allBanked.length === 0) return null;
+              const totalResets = allBanked.reduce((sum, item) => sum + item.reset.count, 0);
               return (
                 <View
                   style={{
@@ -1142,96 +1237,109 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                     gap: 6,
                   }}
                 >
-                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                  <Pressable
+                    onPress={() => setBankedOpen((v) => !v)}
+                    accessibilityRole="button"
+                    accessibilityLabel={bankedOpen ? "Collapse banked resets" : "Expand banked resets"}
+                    style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}
+                  >
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <Icon
+                        name={bankedOpen ? "ChevronDown" : "ChevronRight"}
+                        size={13}
+                        color={colors.accent}
+                      />
                       <Icon name="RefreshCw" size={12} color={colors.accent} />
                       <Text style={{ color: colors.foreground, fontSize: 11.5, fontWeight: "700" }}>
-                        Banked Resets Ready
+                        Banked Resets Ready ({totalResets})
                       </Text>
                     </View>
                     <Text style={{ color: colors.foregroundMuted, fontSize: 10.5 }}>
                       Use before expiry
                     </Text>
-                  </View>
-                  {allBanked.map(({ pool, reset }) => {
-                    const urgent = reset.remainingHours != null && reset.remainingHours <= 12;
-                    const soon = reset.remainingHours != null && reset.remainingHours <= 48;
-                    const accent = urgent
-                      ? colors.statusDanger
-                      : soon
-                        ? colors.statusWarning
-                        : colors.accent;
-                    const expDate = formatExpiryDateTime(reset.expiresAt);
-                    const expLeft =
-                      reset.remainingHours != null ? formatDuration(reset.remainingHours) : null;
-                    return (
-                      <View
-                        key={reset.id}
-                        style={{
-                          flexDirection: "row",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                          backgroundColor: colors.surface0,
-                          borderRadius: 8,
-                          borderWidth: 1,
-                          borderColor: urgent
-                            ? "rgba(239, 68, 68, 0.45)"
-                            : soon
-                              ? "rgba(245, 158, 11, 0.4)"
-                              : colors.border,
-                          paddingHorizontal: 9,
-                          paddingVertical: 7,
-                        }}
-                      >
-                        <View style={{ flex: 1, gap: 2 }}>
-                          <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "700" }}>
-                            {pool.label} · {reset.count} {resetKindLabel(reset.kind, reset.count)}
-                          </Text>
-                          <Text style={{ color: accent, fontSize: 11, fontWeight: "600", fontFamily: monoFont() }}>
-                            {expLeft
-                              ? `Expires ${expDate} (${expLeft} left)`
-                              : "No expiry set"}
-                          </Text>
-                        </View>
-                        {reset.source === "manual" ? (
-                          <Pressable
-                            onPress={() => void handleConsumeReset(reset.id)}
-                            accessibilityRole="button"
-                            accessibilityLabel={`Mark ${pool.label} reset used`}
-                            style={{
-                              paddingHorizontal: 8,
-                              paddingVertical: 4,
-                              borderRadius: 6,
-                              borderWidth: 1,
-                              borderColor: colors.border,
-                              backgroundColor: colors.surface1,
-                            }}
-                          >
-                            <Text style={{ color: colors.foreground, fontSize: 10.5, fontWeight: "600" }}>
-                              Mark used
-                            </Text>
-                          </Pressable>
-                        ) : (
+                  </Pressable>
+                  {bankedOpen
+                    ? allBanked.map(({ pool, reset }) => {
+                        const urgent = reset.remainingHours != null && reset.remainingHours <= 12;
+                        const soon = reset.remainingHours != null && reset.remainingHours <= 48;
+                        const accent = urgent
+                          ? colors.statusDanger
+                          : soon
+                            ? colors.statusWarning
+                            : colors.accent;
+                        const expDate = formatExpiryDateTime(reset.expiresAt);
+                        const expLeft =
+                          reset.remainingHours != null ? formatDuration(reset.remainingHours) : null;
+                        return (
                           <View
+                            key={reset.id}
                             style={{
-                              paddingHorizontal: 7,
-                              paddingVertical: 2.5,
-                              borderRadius: 6,
-                              backgroundColor: "rgba(52, 211, 153, 0.14)",
+                              flexDirection: "row",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                              backgroundColor: colors.surface0,
+                              borderRadius: 8,
+                              borderWidth: 1,
+                              borderColor: urgent
+                                ? "rgba(239, 68, 68, 0.45)"
+                                : soon
+                                  ? "rgba(245, 158, 11, 0.4)"
+                                  : colors.border,
+                              paddingHorizontal: 9,
+                              paddingVertical: 7,
                             }}
                           >
-                            <Text style={{ color: colors.statusSuccess, fontSize: 10, fontWeight: "700" }}>
-                              LIVE
-                            </Text>
+                            <View style={{ flex: 1, gap: 2 }}>
+                              <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "700" }}>
+                                {pool.label} · {reset.count} {resetKindLabel(reset.kind, reset.count)}
+                              </Text>
+                              <Text style={{ color: accent, fontSize: 11, fontWeight: "600", fontFamily: monoFont() }}>
+                                {expLeft
+                                  ? `Expires ${expDate} (${expLeft} left)`
+                                  : "No expiry set"}
+                              </Text>
+                            </View>
+                            {reset.source === "manual" ? (
+                              <Pressable
+                                onPress={() => void handleConsumeReset(reset.id)}
+                                accessibilityRole="button"
+                                accessibilityLabel={`Mark ${pool.label} reset used`}
+                                style={{
+                                  paddingHorizontal: 8,
+                                  paddingVertical: 4,
+                                  borderRadius: 6,
+                                  borderWidth: 1,
+                                  borderColor: colors.border,
+                                  backgroundColor: colors.surface1,
+                                }}
+                              >
+                                <Text style={{ color: colors.foreground, fontSize: 10.5, fontWeight: "600" }}>
+                                  Mark used
+                                </Text>
+                              </Pressable>
+                            ) : (
+                              <View
+                                style={{
+                                  paddingHorizontal: 7,
+                                  paddingVertical: 2.5,
+                                  borderRadius: 6,
+                                  backgroundColor: "rgba(52, 211, 153, 0.14)",
+                                }}
+                              >
+                                <Text style={{ color: colors.statusSuccess, fontSize: 10, fontWeight: "700" }}>
+                                  LIVE
+                                </Text>
+                              </View>
+                            )}
                           </View>
-                        )}
-                      </View>
-                    );
-                  })}
+                        );
+                      })
+                    : null}
                 </View>
               );
-            })()}
+            })()
+              : null}
 
             <View style={{ gap: 8 }}>
               {trackedPools.map((pool) => (
@@ -1240,30 +1348,37 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                   pool={pool}
                   poolCost={costByPool.get(pool.pool) ?? null}
                   costWindow={costWindow}
+                  compact={compactMode}
                   onConsumeReset={handleConsumeReset}
                   colors={colors}
                 />
               ))}
             </View>
 
-            {untrackedPools.length > 0 ? (
+            {showUntrackedPools && untrackedPools.length > 0 ? (
               <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
                 Untracked: {untrackedPools.map((p) => p.label).join(", ")}
               </Text>
             ) : null}
+              </>
+            ) : null}
           </View>
 
-          {/* Card 3: API-Equivalent Cost Estimates (ported from T3 Code) */}
-          <CostEstimatesCard
-            costs={costs}
-            costWindow={costWindow}
-            loading={costsLoading}
-            error={costsError}
-            showModels={showCostModels}
-            onToggleModels={() => setShowCostModels((v) => !v)}
-            onSelectWindow={selectCostWindow}
-            colors={colors}
-          />
+          {/* Card 3: API-Equivalent Cost Estimates (collapsible, respects settings) */}
+          {costsSectionMode !== "hidden" ? (
+            <CostEstimatesCard
+              costs={costs}
+              costWindow={costWindow}
+              loading={costsLoading}
+              error={costsError}
+              open={costsOpen}
+              onToggleOpen={() => setCostsOpen((v) => !v)}
+              showModels={showCostModels}
+              onToggleModels={() => setShowCostModels((v) => !v)}
+              onSelectWindow={selectCostWindow}
+              colors={colors}
+            />
+          ) : null}
 
           {/* Sync AA inline notice */}
           {syncNotice ? (
@@ -1356,12 +1471,14 @@ function PoolCard({
   pool,
   poolCost,
   costWindow,
+  compact = false,
   onConsumeReset,
   colors,
 }: {
   pool: PoolStatus;
   poolCost: PoolCostBreakdown | null;
   costWindow: CostWindow;
+  compact?: boolean;
   onConsumeReset: (id: string) => void;
   colors: Colors;
 }) {
@@ -1403,14 +1520,45 @@ function PoolCard({
         gap: 7,
       }}
     >
-      {/* Top Row: Name + Mode Badge */}
+      {/* Top Row: Name + Peak/Off-Peak Pill + Mode Badge */}
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-        <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6, flex: 1 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, flex: 1 }}>
           <Text style={{ color: colors.foreground, fontSize: 12.5, fontWeight: "700" }}>
             {pool.label}
           </Text>
           {pool.planLabel ? (
             <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{pool.planLabel}</Text>
+          ) : null}
+          {pool.peak ? (
+            <View
+              style={{
+                paddingHorizontal: 6,
+                paddingVertical: 1.5,
+                borderRadius: 999,
+                backgroundColor:
+                  pool.peak.status === "peak" || pool.peak.status === "peak_soon"
+                    ? "rgba(245, 158, 11, 0.16)"
+                    : "rgba(52, 211, 153, 0.12)",
+                borderWidth: 1,
+                borderColor:
+                  pool.peak.status === "peak" || pool.peak.status === "peak_soon"
+                    ? "rgba(245, 158, 11, 0.4)"
+                    : "rgba(52, 211, 153, 0.32)",
+              }}
+            >
+              <Text
+                style={{
+                  color:
+                    pool.peak.status === "peak" || pool.peak.status === "peak_soon"
+                      ? colors.statusWarning
+                      : colors.statusSuccess,
+                  fontSize: 9.5,
+                  fontWeight: "700",
+                }}
+              >
+                {pool.peak.badgeLabel}
+              </Text>
+            </View>
           ) : null}
         </View>
 
@@ -1429,6 +1577,12 @@ function PoolCard({
           </Text>
         </View>
       </View>
+
+      {pool.peak && pool.peak.status !== "off_peak" ? (
+        <Text style={{ color: colors.foregroundMuted, fontSize: 10.5, lineHeight: 14 }}>
+          {pool.peak.guidance}
+        </Text>
+      ) : null}
 
       {/* Weekly Bar */}
       {pool.weekly ? (
@@ -1452,119 +1606,51 @@ function PoolCard({
         />
       ) : null}
 
-      {/* Banked Resets & Strategic Advice */}
-      {pool.bankedResets && pool.bankedResets.length > 0 ? (
+      {/* Strategic Reset Advice only (inventory lives in Banked Resets Ready above — no duplication) */}
+      {pool.resetAdvice &&
+      (pool.resetAdvice.action !== "hold" || pool.resetAdvice.severity !== "info") ? (
         <View
           style={{
-            gap: 6,
-            paddingTop: 6,
-            borderTopWidth: 1,
-            borderTopColor: colors.border,
+            paddingHorizontal: 9,
+            paddingVertical: 6,
+            borderRadius: 8,
+            backgroundColor:
+              pool.resetAdvice.action === "pop_now"
+                ? "rgba(52, 211, 153, 0.14)"
+                : pool.resetAdvice.severity === "urgent"
+                  ? "rgba(239, 68, 68, 0.16)"
+                  : "rgba(245, 158, 11, 0.14)",
+            borderWidth: 1,
+            borderColor:
+              pool.resetAdvice.action === "pop_now"
+                ? "rgba(52, 211, 153, 0.4)"
+                : pool.resetAdvice.severity === "urgent"
+                  ? "rgba(239, 68, 68, 0.45)"
+                  : "rgba(245, 158, 11, 0.4)",
           }}
         >
-          {pool.resetAdvice &&
-          (pool.resetAdvice.action !== "hold" || pool.resetAdvice.severity !== "info") ? (
-            <View
-              style={{
-                paddingHorizontal: 9,
-                paddingVertical: 6,
-                borderRadius: 8,
-                backgroundColor:
-                  pool.resetAdvice.action === "pop_now"
-                    ? "rgba(52, 211, 153, 0.14)"
-                    : pool.resetAdvice.severity === "urgent"
-                      ? "rgba(239, 68, 68, 0.16)"
-                      : "rgba(245, 158, 11, 0.14)",
-                borderWidth: 1,
-                borderColor:
-                  pool.resetAdvice.action === "pop_now"
-                    ? "rgba(52, 211, 153, 0.4)"
-                    : pool.resetAdvice.severity === "urgent"
-                      ? "rgba(239, 68, 68, 0.45)"
-                      : "rgba(245, 158, 11, 0.4)",
-              }}
-            >
-              <Text
-                style={{
-                  fontSize: 11.5,
-                  fontWeight: "700",
-                  color:
-                    pool.resetAdvice.action === "pop_now"
-                      ? colors.statusSuccess
-                      : pool.resetAdvice.severity === "urgent"
-                        ? colors.statusDanger
-                        : colors.statusWarning,
-                }}
-              >
-                {pool.resetAdvice.headline}
-              </Text>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 10.5, marginTop: 1 }}>
-                {pool.resetAdvice.detail}
-              </Text>
-            </View>
-          ) : null}
-
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-            {pool.bankedResets.map((r: BankedResetEntry) => {
-              const urgent = r.remainingHours != null && r.remainingHours <= 12;
-              const soon = r.remainingHours != null && r.remainingHours <= 48;
-              const pillColor = urgent
-                ? colors.statusDanger
-                : soon
-                  ? colors.statusWarning
-                  : colors.accent;
-              const expDate = formatExpiryDateTime(r.expiresAt);
-              return (
-                <View
-                  key={r.id}
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 6,
-                    paddingHorizontal: 8,
-                    paddingVertical: 4,
-                    borderRadius: 7,
-                    backgroundColor: colors.surface1,
-                    borderWidth: 1,
-                    borderColor: urgent
-                      ? "rgba(239, 68, 68, 0.45)"
-                      : soon
-                        ? "rgba(245, 158, 11, 0.4)"
-                        : colors.border,
-                  }}
-                >
-                  <Icon name="RefreshCw" size={11} color={pillColor} />
-                  <Text style={{ color: pillColor, fontSize: 11, fontWeight: "700", fontFamily: monoFont() }}>
-                    {r.count} {resetKindLabel(r.kind, r.count)}
-                    {r.remainingHours != null
-                      ? ` · Exp ${expDate} (${formatDuration(r.remainingHours)})`
-                      : ""}
-                  </Text>
-                  {r.source === "manual" ? (
-                    <Pressable
-                      onPress={() => onConsumeReset(r.id)}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Mark ${r.kind} reset used`}
-                      style={{
-                        paddingHorizontal: 6,
-                        paddingVertical: 2,
-                        borderRadius: 4,
-                        backgroundColor: colors.surface2,
-                      }}
-                    >
-                      <Text style={{ color: colors.foreground, fontSize: 10, fontWeight: "600" }}>
-                        Mark used
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                </View>
-              );
-            })}
-          </View>
+          <Text
+            style={{
+              fontSize: 11.5,
+              fontWeight: "700",
+              color:
+                pool.resetAdvice.action === "pop_now"
+                  ? colors.statusSuccess
+                  : pool.resetAdvice.severity === "urgent"
+                    ? colors.statusDanger
+                    : colors.statusWarning,
+            }}
+          >
+            {pool.resetAdvice.headline}
+          </Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 10.5, marginTop: 1 }}>
+            {pool.resetAdvice.detail}
+          </Text>
         </View>
       ) : null}
 
-      {/* 15m Burn Rate & Limit ETA */}
+      {/* 15m Burn Rate & Limit ETA (hidden in compact mode) */}
+      {!compact ? (
       <View
         style={{
           flexDirection: "row",
@@ -1612,6 +1698,7 @@ function PoolCard({
           </Text>
         </View>
       </View>
+      ) : null}
     </View>
   );
 }
@@ -1664,6 +1751,8 @@ function CostEstimatesCard({
   costWindow,
   loading,
   error,
+  open,
+  onToggleOpen,
   showModels,
   onToggleModels,
   onSelectWindow,
@@ -1673,6 +1762,8 @@ function CostEstimatesCard({
   costWindow: CostWindow;
   loading: boolean;
   error: string | null;
+  open: boolean;
+  onToggleOpen: () => void;
   showModels: boolean;
   onToggleModels: () => void;
   onSelectWindow: (next: CostWindow) => void;
@@ -1707,59 +1798,78 @@ function CostEstimatesCard({
           gap: 8,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <Pressable
+          onPress={onToggleOpen}
+          accessibilityRole="button"
+          accessibilityLabel={open ? "Collapse API-equivalent cost" : "Expand API-equivalent cost"}
+          style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}
+        >
+          <Icon
+            name={open ? "ChevronDown" : "ChevronRight"}
+            size={14}
+            color={colors.foregroundMuted}
+          />
           <Text style={{ color: colors.foreground, fontSize: 12.5, fontWeight: "700" }}>
             API-Equivalent Cost
           </Text>
+          {!open && costs ? (
+            <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontFamily: monoFont() }}>
+              · {costWindow} {formatUsd(costs.totalCostUsd)}
+            </Text>
+          ) : null}
           {loading ? <ActivityIndicator size="small" color={colors.foregroundMuted} /> : null}
-        </View>
+        </Pressable>
 
-        <View
-          style={{
-            flexDirection: "row",
-            backgroundColor: colors.surface0,
-            borderRadius: 8,
-            borderWidth: 1,
-            borderColor: colors.border,
-            padding: 2,
-            gap: 2,
-          }}
-        >
-          {COST_WINDOWS.map((w) => {
-            const active = w.id === costWindow;
-            return (
-              <Pressable
-                key={w.id}
-                onPress={() => onSelectWindow(w.id)}
-                style={{
-                  paddingHorizontal: 8,
-                  paddingVertical: 3.5,
-                  borderRadius: 6,
-                  backgroundColor: active ? colors.surface2 : "transparent",
-                }}
-              >
-                <Text
+        {open ? (
+          <View
+            style={{
+              flexDirection: "row",
+              backgroundColor: colors.surface0,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: colors.border,
+              padding: 2,
+              gap: 2,
+            }}
+          >
+            {COST_WINDOWS.map((w) => {
+              const active = w.id === costWindow;
+              return (
+                <Pressable
+                  key={w.id}
+                  onPress={() => onSelectWindow(w.id)}
                   style={{
-                    fontSize: 11,
-                    fontWeight: active ? "700" : "500",
-                    color: active ? colors.foreground : colors.foregroundMuted,
+                    paddingHorizontal: 8,
+                    paddingVertical: 3.5,
+                    borderRadius: 6,
+                    backgroundColor: active ? colors.surface2 : "transparent",
                   }}
                 >
-                  {w.label}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: active ? "700" : "500",
+                      color: active ? colors.foreground : colors.foregroundMuted,
+                    }}
+                  >
+                    {w.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : null}
       </View>
 
-      {error ? (
-        <Text style={{ color: colors.statusDanger, fontSize: 11.5 }}>
-          Could not scan local usage: {error}
-        </Text>
-      ) : null}
+      {open ? (
+        <>
+          {error ? (
+            <Text style={{ color: colors.statusDanger, fontSize: 11.5 }}>
+              Could not scan local usage: {error}
+            </Text>
+          ) : null}
 
-      {costs ? (
+          {costs ? (
         <>
           {/* Headline KPI Row */}
           <View style={{ flexDirection: "row", gap: 8 }}>
@@ -2028,6 +2138,8 @@ function CostEstimatesCard({
         <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
           Scanning local agent transcripts…
         </Text>
+      ) : null}
+        </>
       ) : null}
     </View>
   );

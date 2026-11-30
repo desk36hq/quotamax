@@ -47,7 +47,7 @@ export const RESET_EXPIRY_PRESETS: readonly { id: string; label: string; hours: 
   { id: "none", label: "No expiry", hours: null },
 ];
 
-export const AA_KEY_URL = "https://artificialanalysis.ai/insights";
+export const AA_KEY_URL = "https://artificialanalysis.ai/api-reference";
 
 export interface ViewState {
   snapshot: QuotaAdvisorSnapshot | null;
@@ -210,10 +210,10 @@ function renderSettings(s: ViewState): string {
   <div class="qm-settings-body">
     <div>
       <div class="qm-setting-title">Artificial Analysis API Key</div>
-      <div class="qm-setting-desc">Stored in Orca's encrypted plugin secrets on this computer. Used to pull live Intelligence Index, Coding Index, and pricing into your local models.json catalog.</div>
+      <div class="qm-setting-desc">Stored in Orca's encrypted plugin secrets on this computer. Benchmark data provided by artificialanalysis.ai (used to pull live Intelligence Index, Coding Index, and pricing into your local models.json catalog).</div>
     </div>
     <div class="qm-row">
-      <input id="qm-key" class="qm-input" type="${s.revealKey ? "text" : "password"}" value="${esc(s.keyDraft)}" placeholder="${hasKey ? "Key saved. Paste a new key to replace it" : "Paste free API key from artificialanalysis.ai/insights"}" autocomplete="off" spellcheck="false" aria-label="Artificial Analysis API key">
+      <input id="qm-key" class="qm-input" type="${s.revealKey ? "text" : "password"}" value="${esc(s.keyDraft)}" placeholder="${hasKey ? "Key saved. Paste a new key to replace it" : "Paste free API key from artificialanalysis.ai/api-reference"}" autocomplete="off" spellcheck="false" aria-label="Artificial Analysis API key">
       ${button("qm-btn is-fg", "toggle-reveal", s.revealKey ? "Hide" : "Show")}
     </div>
     <div class="qm-row is-wrap">
@@ -347,11 +347,19 @@ function renderPool(pool: PoolStatus, poolCost: PoolCostBreakdown | undefined, c
         })
         .join("")}</div></div>`
     : "";
+  const peakBadge = pool.peak
+    ? `<span class="qm-pill" style="font-size:9.5px;opacity:0.95">${esc(pool.peak.badgeLabel)}</span>`
+    : "";
+  const peakNote =
+    pool.peak && pool.peak.status !== "off_peak"
+      ? `<div class="qm-burn" style="margin-top:-2px"><span>${esc(pool.peak.guidance)}</span></div>`
+      : "";
   return `<div class="qm-pool mode-${esc(pool.mode)}">
   <div class="qm-pool-head">
-    <div class="qm-pool-name"><strong>${esc(pool.label)}</strong>${pool.planLabel ? `<span>${esc(pool.planLabel)}</span>` : ""}</div>
+    <div class="qm-pool-name"><strong>${esc(pool.label)}</strong>${pool.planLabel ? `<span>${esc(pool.planLabel)}</span>` : ""}${peakBadge}</div>
     <span class="qm-pill">${esc(modeLabel(pool.mode, pool.weekly?.pace ?? null))}</span>
   </div>
+  ${peakNote}
   ${pool.weekly ? barRow(longLabel, pool.weekly.usedPct, formatDuration(pool.weekly.remainingHours), weeklyFill) : ""}
   ${pool.short ? barRow("5-hour", pool.short.usedPct, formatDuration(pool.short.remainingHours), shortFill) : ""}
   ${bankedHtml}

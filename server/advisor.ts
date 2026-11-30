@@ -10,6 +10,7 @@ import type {
   BurnMode,
   BurnRateEstimate,
   ModelRecommendation,
+  PeakSchedule,
   PoolStatus,
   QuotaAdvisorSnapshot,
   SyncAaResult,
@@ -17,11 +18,12 @@ import type {
   WindowStats,
 } from "../shared/types";
 import { BankedResetManager, computeResetAdvice, isWindowStale } from "./bankedResets";
+import { evaluatePeakSchedule } from "./peakHours";
 import type { QuotaSource, UsageReportEntry, UsageWindowRaw } from "./quotaSource";
 
 const AA_ENDPOINTS = [
-  "https://artificialanalysis.ai/api/v2/data/llms/models",
   "https://artificialanalysis.ai/api/v2/language/models",
+  "https://artificialanalysis.ai/api/v2/language/models/free",
 ];
 
 const POLL_INTERVAL_MS = 90_000;
@@ -47,6 +49,8 @@ export interface CatalogPool {
   weeklyWindowIds?: string[];
   /** Length assumed for the long window when the source omits it (default 7 days). */
   weeklyWindowSeconds?: number;
+  /** Optional time-of-day peak multiplier schedule (e.g. GLM Mon–Fri 06:00–10:00 UTC). */
+  peakSchedule?: PeakSchedule;
   /** Hosts whose quota source can report this pool (informational; shown in the README). */
   hosts?: string[];
 }
@@ -97,6 +101,21 @@ const isNum = (v: unknown): v is number => typeof v === "number" && !Number.isNa
 const isNullableNum = (v: unknown) => v === null || isNum(v);
 const isStrArray = (v: unknown): v is string[] => Array.isArray(v) && v.every(isStr);
 
+function validPeakSchedule(v: unknown): v is PeakSchedule {
+  if (!isObj(v) || !isNum(v.peakMultiplier) || v.peakMultiplier <= 1 || !Array.isArray(v.windows)) {
+    return false;
+  }
+  if (v.windowLabel !== undefined && !isStr(v.windowLabel)) return false;
+  return v.windows.every(
+    (w) =>
+      isObj(w) &&
+      Array.isArray(w.days) &&
+      w.days.every((d) => isNum(d) && Number.isInteger(d) && d >= 0 && d <= 6) &&
+      isStr(w.startUtc) &&
+      isStr(w.endUtc)
+  );
+}
+
 function validPool(v: unknown): v is CatalogPool {
   return (
     isObj(v) &&
@@ -109,6 +128,7 @@ function validPool(v: unknown): v is CatalogPool {
     (v.shortWindowIds === undefined || isStrArray(v.shortWindowIds)) &&
     (v.weeklyWindowIds === undefined || isStrArray(v.weeklyWindowIds)) &&
     (v.weeklyWindowSeconds === undefined || (isNum(v.weeklyWindowSeconds) && v.weeklyWindowSeconds > 0)) &&
+    (v.peakSchedule === undefined || validPeakSchedule(v.peakSchedule)) &&
     (v.hosts === undefined || isStrArray(v.hosts))
   );
 }
@@ -532,6 +552,21 @@ function scoreModelForTask(
     penalty += modelLimit.penalty;
   }
 
+  // Peak-hour penalty for NEW tasks (zero cached context); skip in HAMMER mode where
+  // burning expiring quota still beats letting it go unused.
+  let peakNote = "";
+  const peak = poolState.peak;
+  if (peak && mode !== "HAMMER") {
+    if (peak.status === "peak" || (peak.status === "off_peak_soon" && (peak.minutesToTransition ?? 0) > 10)) {
+      const peakFactor = Math.max(0, peak.multiplier - 1);
+      penalty -= Math.min(18, peakFactor * 12 * (0.4 + 0.6 * wEff));
+      peakNote = `In ${peak.multiplier}x peak — prefer off-peak for new tasks; stick if >50k context cached. `;
+    } else if (peak.status === "peak_soon" && (task === "hard" || task === "frontier")) {
+      penalty -= 4;
+      peakNote = `${peak.badgeLabel} — consider an off-peak pool for new long tasks. `;
+    }
+  }
+
   const fitScore = wIq * iq + wEff * eff + penalty + hammerUpgradeBonus;
   const effectiveUrgency = poolState.urgencyBonus + modelUrgencyBonus;
   const totalScore = fitScore + effectiveUrgency;
@@ -566,7 +601,7 @@ function scoreModelForTask(
     fitScore: Number(fitScore.toFixed(1)),
     urgencyBonus: Number(effectiveUrgency.toFixed(2)),
     totalScore: Number(totalScore.toFixed(1)),
-    notes: modelLimit ? `${modelLimit.note}. ${model.notes}` : model.notes,
+    notes: `${peakNote}${modelLimit ? `${modelLimit.note}. ` : ""}${model.notes}`,
   };
 }
 
@@ -587,6 +622,8 @@ export class QuotaAdvisorService {
     reports: UsageReportEntry[];
     bankedByPool: Map<string, BankedResetEntry[]>;
     hasAaKey: boolean;
+    peakAware: boolean;
+    cacheStickThresholdK: number;
   } | null = null;
   private inflight: { key: string; promise: Promise<QuotaAdvisorSnapshot> } | null = null;
   private syncInflight: Promise<SyncAaResult> | null = null;
@@ -740,8 +777,13 @@ export class QuotaAdvisorService {
       };
       pricing?: {
         price_1m_blended_3_to_1?: number | null;
+        price_1m_input_tokens?: number | null;
+        price_1m_output_tokens?: number | null;
       };
       median_output_tokens_per_second?: number | null;
+      performance_v3?: {
+        mean_output_tokens_per_second?: number | null;
+      };
     };
 
     let rows: AaRow[] = [];
@@ -815,8 +857,17 @@ export class QuotaAdvisorService {
       matched++;
       const intelIdx = hit.evaluations?.artificial_analysis_intelligence_index ?? null;
       const codingIdx = hit.evaluations?.artificial_analysis_coding_index ?? null;
-      const blendedPrice = hit.pricing?.price_1m_blended_3_to_1 ?? null;
-      const speedTps = hit.median_output_tokens_per_second ?? null;
+      const inputPrice = hit.pricing?.price_1m_input_tokens;
+      const outputPrice = hit.pricing?.price_1m_output_tokens;
+      const blendedPrice =
+        hit.pricing?.price_1m_blended_3_to_1 ??
+        (typeof inputPrice === "number" && typeof outputPrice === "number"
+          ? Number(((3 * inputPrice + outputPrice) / 4).toFixed(4))
+          : null);
+      const speedTps =
+        hit.median_output_tokens_per_second ??
+        hit.performance_v3?.mean_output_tokens_per_second ??
+        null;
 
       m.aaMetrics = {
         name: hit.name || m.label,
@@ -887,7 +938,9 @@ export class QuotaAdvisorService {
     hasAaKey: boolean,
     nowMs: number,
     error: string | null,
-    recordSamples: boolean
+    recordSamples: boolean,
+    peakAware = true,
+    cacheStickThresholdK = 50
   ): { snapshot: QuotaAdvisorSnapshot; nextDeadlineMs: number | null } {
     const nowIso = new Date(nowMs).toISOString();
     let nextDeadlineMs: number | null = null;
@@ -902,6 +955,8 @@ export class QuotaAdvisorService {
     const rawWindowsByPool = new Map<string, UsageWindowRaw[]>();
     const fableBoostByPool = new Map<string, number>();
     const pools: PoolStatus[] = Object.entries(catalog.pools).map(([poolKey, cfg]) => {
+      const peak = peakAware ? evaluatePeakSchedule(cfg.peakSchedule, nowMs, cacheStickThresholdK) : null;
+      noteDeadline(peak?.nextTransitionAt);
       // Prune any banked credit expired at nowMs
       const poolBanked = (bankedByPool.get(poolKey) ?? [])
         .filter((e) => !e.expiresAt || Date.parse(e.expiresAt) > nowMs)
@@ -943,6 +998,7 @@ export class QuotaAdvisorService {
           },
           bankedResets: poolBanked,
           resetAdvice: advice,
+          peak,
         };
       }
 
@@ -994,6 +1050,7 @@ export class QuotaAdvisorService {
           burn,
           bankedResets: poolBanked,
           resetAdvice: advice,
+          peak,
         };
       }
 
@@ -1099,6 +1156,7 @@ export class QuotaAdvisorService {
         burn,
         bankedResets: poolBanked,
         resetAdvice,
+        peak,
       };
     });
 
@@ -1170,6 +1228,8 @@ export class QuotaAdvisorService {
       // Use a single post-fetch clock after ALL awaits so deadlines & staleness are exact at delivery
       const nowMs = Date.now();
       const hasAaKey = Boolean(resolveAaApiKey(settings));
+      const peakAware = settings.peakAware ?? true;
+      const cacheStickThresholdK = settings.cacheStickThresholdK ?? 50;
       const { snapshot, nextDeadlineMs } = this.buildSnapshot(
         catalog,
         reports,
@@ -1177,7 +1237,9 @@ export class QuotaAdvisorService {
         hasAaKey,
         nowMs,
         null,
-        true
+        true,
+        peakAware,
+        cacheStickThresholdK
       );
       const currentAccountKey = this.bankedResets.getAccountIdentityKey();
       if (currentAccountKey !== requestedAccountKey) {
@@ -1191,7 +1253,14 @@ export class QuotaAdvisorService {
         this.latest = snapshot;
         this.latestAccountKey = currentAccountKey;
         this.latestNextDeadlineMs = nextDeadlineMs;
-        this.latestInputs = { accountKey: currentAccountKey, reports, bankedByPool, hasAaKey };
+        this.latestInputs = {
+          accountKey: currentAccountKey,
+          reports,
+          bankedByPool,
+          hasAaKey,
+          peakAware,
+          cacheStickThresholdK,
+        };
         for (const listener of this.listeners) {
           listener(snapshot);
         }
@@ -1232,7 +1301,9 @@ export class QuotaAdvisorService {
               retainedInputs.hasAaKey,
               errMs,
               msg,
-              false
+              false,
+              retainedInputs.peakAware,
+              retainedInputs.cacheStickThresholdK
             ).snapshot
           : {
               generatedAt: errIso,
