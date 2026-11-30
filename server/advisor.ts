@@ -1198,42 +1198,53 @@ export class QuotaAdvisorService {
       }
       return snapshot;
     } catch (err) {
-      const errMs = Date.now();
-      const errIso = new Date(errMs).toISOString();
       const rawMsg = err instanceof Error ? err.message : String(err);
       const msg =
         rawMsg.split(/\r?\n/)[0]?.slice(0, 200) || `Failed to read ${this.quotaSource.displayName}`;
+      const preAccountKey = this.bankedResets.getAccountIdentityKey();
+      const retainedInputs =
+        this.latestInputs && this.latestInputs.accountKey === preAccountKey
+          ? this.latestInputs
+          : null;
+      const freshBankedByPool = retainedInputs
+        ? await this.bankedResets
+            .getByPool(false, Date.now())
+            .catch(() => retainedInputs.bankedByPool)
+        : null;
+
+      // Capture decision clock & active account identity AFTER the final await
+      const errMs = Date.now();
+      const errIso = new Date(errMs).toISOString();
       const currentAccountKey = this.bankedResets.getAccountIdentityKey();
-      // Recompute the entire fallback snapshot (pools, modes, advice, recommendations) from retained
-      // usage reports + CURRENT banked reset inventory so manual add/consume/delete mutations and
-      // crossed deadlines are immediately reflected even during a quota-source outage.
-      let fallback: QuotaAdvisorSnapshot;
-      if (this.latestInputs && this.latestInputs.accountKey === currentAccountKey) {
-        const freshBankedByPool = await this.bankedResets
-          .getByPool(false, errMs)
-          .catch(() => this.latestInputs!.bankedByPool);
-        fallback = this.buildSnapshot(
-          this.loadCatalog(),
-          this.latestInputs.reports,
-          freshBankedByPool,
-          this.latestInputs.hasAaKey,
-          errMs,
-          msg,
-          false
-        ).snapshot;
-      } else {
-        fallback = {
-          generatedAt: errIso,
-          lastPolledAt: errIso,
-          pollIntervalMs: POLL_INTERVAL_MS,
-          catalogUpdatedAt: "-",
-          hasAaKey: false,
-          error: msg,
-          pools: [],
-          recommendations: { quick: [], standard: [], hard: [], frontier: [] },
-        };
+      if (currentAccountKey !== requestedAccountKey) {
+        if (this.isLatestReusable(errMs, currentAccountKey)) {
+          return this.latest!;
+        }
+        return this.poll(refresh);
       }
-      if (seq >= this.pollSeq && currentAccountKey === requestedAccountKey) {
+
+      const fallback: QuotaAdvisorSnapshot =
+        retainedInputs && retainedInputs.accountKey === currentAccountKey && freshBankedByPool
+          ? this.buildSnapshot(
+              this.loadCatalog(),
+              retainedInputs.reports,
+              freshBankedByPool,
+              retainedInputs.hasAaKey,
+              errMs,
+              msg,
+              false
+            ).snapshot
+          : {
+              generatedAt: errIso,
+              lastPolledAt: errIso,
+              pollIntervalMs: POLL_INTERVAL_MS,
+              catalogUpdatedAt: "-",
+              hasAaKey: false,
+              error: msg,
+              pools: [],
+              recommendations: { quick: [], standard: [], hard: [], frontier: [] },
+            };
+      if (seq >= this.pollSeq) {
         this.latest = fallback;
         this.latestAccountKey = currentAccountKey;
         for (const listener of this.listeners) {

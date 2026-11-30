@@ -793,6 +793,86 @@ try {
     null,
     "consumeBankedReset during quota outage must clear pop_now immediately"
   );
+
+  // Gated fallback inventory read: (a) credit expires during await -> pruned; (b) account switches during await -> no A data delivered to B
+  failSource = false;
+  process.env.CODEX_HOME = codexHomeA;
+  let releaseDelayedFallback!: () => void;
+  let delayFallbackFetch = false;
+  let fallbackExpIso = new Date(Date.now() + 9 * 3_600_000).toISOString();
+  globalThis.fetch = (async (_url, init) => {
+    const authHdr = (init?.headers as Record<string, string> | undefined)?.authorization ?? "";
+    if (delayFallbackFetch) {
+      await new Promise<void>((r) => {
+        releaseDelayedFallback = r;
+      });
+    }
+    if (authHdr.includes("tok-a")) {
+      return new Response(
+        JSON.stringify({
+          credits: [{ id: "ca-delay", status: "available", reset_type: "weekly", expires_at: fallbackExpIso }],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify({ credits: [] }), { status: 200 });
+  }) as typeof fetch;
+
+  const gatedSvc = new QuotaAdvisorService({
+    readSettings: async () => ({ aaApiKey: "", recalibrateOnSync: false }),
+    quotaSource: burnFallbackSource,
+    bundledCatalog: bundled,
+    dataDir: fs.mkdtempSync(path.join(tmpDir, "gated-fb-")),
+  });
+  fallbackExpIso = new Date(Date.now() + 90).toISOString();
+  await gatedSvc.getSnapshot(true);
+
+  // Wait past expiry while a fallback inventory read is delayed -> must NOT return expired pop_now!
+  failSource = true;
+  await new Promise((r) => setTimeout(r, 120));
+  const snapExpiredDuringFallback = await gatedSvc.getSnapshot(true);
+  assert.equal(
+    snapExpiredDuringFallback.pools.find((p) => p.pool === "codex")?.bankedResets?.length ?? 0,
+    0,
+    "fallback must prune credit expired before completion clock"
+  );
+  assert.equal(snapExpiredDuringFallback.pools.find((p) => p.pool === "codex")?.resetAdvice, null);
+
+  // Switch A -> B while fallback inventory read is genuinely gated (cache TTL elapsed) -> caller & subscriber must NOT receive A's credit!
+  failSource = false;
+  fallbackExpIso = new Date(Date.now() + 9 * 3_600_000).toISOString();
+  await gatedSvc.getSnapshot(true);
+
+  const origDateNow = Date.now;
+  const baseNow = origDateNow();
+  try {
+    // Advance clock 6m past the 5m API cache TTL so catch-block getByPool(false) must await the gated fetch
+    Date.now = () => baseNow + 6 * 60_000;
+    failSource = true;
+    delayFallbackFetch = true;
+    const subPlans: Array<string | null> = [];
+    const unsubGated = gatedSvc.subscribe((s) => {
+      subPlans.push(s.pools.find((p) => p.pool === "codex")?.planLabel ?? null);
+    });
+    const pendingFallback = gatedSvc.getSnapshot(true);
+    await new Promise((r) => setTimeout(r, 15));
+    process.env.CODEX_HOME = codexHomeB;
+    delayFallbackFetch = false;
+    if (releaseDelayedFallback) releaseDelayedFallback();
+    const resAfterSwitch = await pendingFallback;
+    unsubGated();
+    assert.equal(
+      resAfterSwitch.pools.find((p) => p.pool === "codex")?.bankedResets?.length ?? 0,
+      0,
+      "account switch during fallback inventory read must not return Account A's credit"
+    );
+    assert.ok(
+      subPlans.every((p) => p === null),
+      "subscriber must not receive Account A's plan while Account B is active"
+    );
+  } finally {
+    Date.now = origDateNow;
+  }
 } finally {
   globalThis.fetch = origFetch;
   if (origCodexHome === undefined) delete process.env.CODEX_HOME;
