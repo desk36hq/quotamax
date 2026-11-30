@@ -582,6 +582,7 @@ export class QuotaAdvisorService {
   private latest: QuotaAdvisorSnapshot | null = null;
   private latestAccountKey: string | null = null;
   private latestNextDeadlineMs: number | null = null;
+  private latestModelDeadlines = new Map<string, number>();
   private inflight: { key: string; promise: Promise<QuotaAdvisorSnapshot> } | null = null;
   private syncInflight: Promise<SyncAaResult> | null = null;
   private pollSeq = 0;
@@ -667,10 +668,18 @@ export class QuotaAdvisorService {
     this.listeners.clear();
   }
 
+  private isLatestReusable(nowMs: number, accountKey = this.bankedResets.getAccountIdentityKey()): boolean {
+    if (!this.latest || this.latest.error) return false;
+    if (this.latestAccountKey !== accountKey) return false;
+    if (nowMs - Date.parse(this.latest.lastPolledAt) >= 20_000) return false;
+    if (this.latestNextDeadlineMs != null && nowMs >= this.latestNextDeadlineMs) return false;
+    return true;
+  }
+
   subscribe(listener: (snapshot: QuotaAdvisorSnapshot) => void): () => void {
     this.listeners.add(listener);
-    if (this.latest) {
-      listener(this.latest);
+    if (this.isLatestReusable(Date.now())) {
+      listener(this.latest!);
     } else {
       void this.poll(false).catch(() => {});
     }
@@ -680,17 +689,8 @@ export class QuotaAdvisorService {
   }
 
   async getSnapshot(refresh = false): Promise<QuotaAdvisorSnapshot> {
-    const nowMs = Date.now();
-    const accountKey = this.bankedResets.getAccountIdentityKey();
-    const deadlineCrossed = this.latestNextDeadlineMs != null && nowMs >= this.latestNextDeadlineMs;
-    if (
-      !refresh &&
-      this.latest &&
-      this.latestAccountKey === accountKey &&
-      nowMs - Date.parse(this.latest.lastPolledAt) < 20_000 &&
-      !deadlineCrossed
-    ) {
-      return this.latest;
+    if (!refresh && this.isLatestReusable(Date.now())) {
+      return this.latest!;
     }
     return this.poll(refresh);
   }
@@ -902,11 +902,26 @@ export class QuotaAdvisorService {
         resetAdvice,
       };
     });
+    // Suppress recommendations whose model-specific window deadline has passed until refresh succeeds
+    const staleModelIds = new Set<string>();
+    for (const [modelId, deadlineMs] of this.latestModelDeadlines) {
+      if (errMs >= deadlineMs) staleModelIds.add(modelId);
+    }
+    const recommendations =
+      staleModelIds.size > 0
+        ? (Object.fromEntries(
+            VALID_TASKS.map((t) => [
+              t,
+              (snapshot.recommendations[t] ?? []).filter((m) => !staleModelIds.has(m.modelId)),
+            ])
+          ) as Record<TaskTier, ModelRecommendation[]>)
+        : snapshot.recommendations;
     return {
       ...snapshot,
       lastPolledAt: errIso,
       error: errorMsg,
       pools,
+      recommendations,
     };
   }
 
@@ -1148,6 +1163,7 @@ export class QuotaAdvisorService {
 
       // Models with a limit of their own inside the pool (e.g. Claude's weekly Fable limit).
       const modelLimits = new Map<CatalogModel, ModelLimit>();
+      const nextModelDeadlines = new Map<string, number>();
       for (const m of eligibleModels) {
         if (!m.modelWindowId) continue;
         const cfg = catalog.pools[m.pool];
@@ -1157,6 +1173,12 @@ export class QuotaAdvisorService {
           cfg?.weeklyWindowSeconds ?? 604_800
         );
         noteDeadline(stats?.resetsAt);
+        if (stats?.resetsAt) {
+          const ms = Date.parse(stats.resetsAt);
+          if (Number.isFinite(ms) && ms > nowMs) {
+            nextModelDeadlines.set(m.id, ms);
+          }
+        }
         const limit = stats && !isWindowStale(stats, nowMs) ? modelLimitFrom(stats, m) : null;
         if (limit) modelLimits.set(m, limit);
       }
@@ -1187,10 +1209,18 @@ export class QuotaAdvisorService {
         recommendations,
       };
       const currentAccountKey = this.bankedResets.getAccountIdentityKey();
-      if (seq >= this.pollSeq && currentAccountKey === requestedAccountKey) {
+      if (currentAccountKey !== requestedAccountKey) {
+        // Account switched while this poll was in flight — never return the superseded account's snapshot
+        if (this.isLatestReusable(Date.now(), currentAccountKey)) {
+          return this.latest!;
+        }
+        return this.poll(refresh);
+      }
+      if (seq >= this.pollSeq) {
         this.latest = snapshot;
         this.latestAccountKey = currentAccountKey;
         this.latestNextDeadlineMs = nextDeadlineMs;
+        this.latestModelDeadlines = nextModelDeadlines;
         for (const listener of this.listeners) {
           listener(snapshot);
         }
@@ -1219,7 +1249,7 @@ export class QuotaAdvisorService {
       if (seq >= this.pollSeq && currentAccountKey === requestedAccountKey) {
         this.latest = fallback;
         this.latestAccountKey = currentAccountKey;
-        this.latestNextDeadlineMs = null;
+        // Preserve nextDeadlineMs (and error snapshots bypass cache anyway via isLatestReusable)
         for (const listener of this.listeners) {
           listener(fallback);
         }

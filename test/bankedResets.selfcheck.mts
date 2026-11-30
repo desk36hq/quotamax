@@ -666,21 +666,51 @@ try {
   await advSvc.getSnapshot(false);
   assert.equal(fetchCount, countBeforeCachedRead, "already-stale windows must not trigger re-poll on every cached read");
 
-  // Failed refresh after a credit expires must prune expired credit & clear pop_now from fallback!
+  // Failed refresh BEFORE a credit expires must NOT cache expired advice after expiry!
+  failSource = false;
   await advSvc.addBankedReset({
     pool: "codex",
     kind: "weekly",
     count: 1,
-    expiresAt: new Date(Date.now() + 80).toISOString(),
+    expiresAt: new Date(Date.now() + 120).toISOString(),
   });
-  const snapWithExpiring = await advSvc.getSnapshot(false);
-  assert.equal(snapWithExpiring.pools.find((p) => p.pool === "codex")?.resetAdvice?.action, "pop_now");
+  failSource = true;
+  // Fail refresh at +20ms (while credit is still live)
+  const snapFailBeforeExp = await advSvc.getSnapshot(true);
+  assert.ok(snapFailBeforeExp.error);
+  // Wait past +120ms expiry -> unforced getSnapshot(false) must NOT return cached expired pop_now!
+  await new Promise((r) => setTimeout(r, 140));
+  const snapAfterExp = await advSvc.getSnapshot(false);
+  assert.equal(snapAfterExp.pools.find((p) => p.pool === "codex")?.bankedResets?.length ?? 0, 0, "pre-expiry refresh failure must not return expired credit after expiry");
+  assert.equal(snapAfterExp.pools.find((p) => p.pool === "codex")?.resetAdvice, null);
+
+  // subscribe() after account switch must NOT deliver Account A's snapshot to Account B
+  failSource = false;
+  process.env.CODEX_HOME = codexHomeA;
+  await advSvc.getSnapshot(true);
+  process.env.CODEX_HOME = codexHomeB;
+  const subDelivered: number[] = [];
+  const unsub = advSvc.subscribe((s) => {
+    subDelivered.push(s.pools.find((p) => p.pool === "codex")?.bankedResets?.length ?? 0);
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  unsub();
+  assert.ok(subDelivered.every((n) => n === 0), "subscribe() after account switch must never deliver Account A credits");
+
+  // Crossed Fable deadline + refresh failure suppresses stale -60 Fable recommendation instead of returning stale fitScore 31.7
+  fableResetAt = new Date(Date.now() + 80).toISOString();
+  const snapFreshFable = await advSvc.getSnapshot(true);
+  assert.ok(
+    (snapFreshFable.recommendations.frontier.find((m) => m.modelId.includes("fable"))?.fitScore ?? 100) < 50
+  );
   await new Promise((r) => setTimeout(r, 120));
   failSource = true;
-  const snapFallback = await advSvc.getSnapshot(false);
-  assert.ok(snapFallback.error, "failed refresh reports error");
-  assert.equal(snapFallback.pools.find((p) => p.pool === "codex")?.bankedResets?.length ?? 0, 0, "error fallback must prune expired credit");
-  assert.equal(snapFallback.pools.find((p) => p.pool === "codex")?.resetAdvice, null, "error fallback must not keep expired pop_now");
+  const snapFableFail = await advSvc.getSnapshot(false);
+  assert.equal(
+    snapFableFail.recommendations.frontier.find((m) => m.modelId.includes("fable")),
+    undefined,
+    "crossed Fable deadline during failed refresh suppresses stale-scored Fable recommendation"
+  );
 } finally {
   globalThis.fetch = origFetch;
   if (origCodexHome === undefined) delete process.env.CODEX_HOME;
