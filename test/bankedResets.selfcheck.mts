@@ -347,13 +347,16 @@ const strictCodex = parseCodexResetCredits(
     credits: [
       { id: "bad1", status: "available", reset_type: "small", expires_at: isoIn(10) },
       { id: "bad2", status: "available", expires_at: isoIn(10) },
+      { id: "bad3", status: "available", reset_type: "codex_rate_limits", is_supported_by_plan: false, expires_at: isoIn(10) },
       { id: "ok1", status: "available", reset_type: "weekly", expires_at: isoIn(10) },
+      { id: "ok2", status: "available", reset_type: "codex_rate_limits", is_supported_by_plan: true, expires_at: isoIn(12) },
     ],
   },
   nowMs
 );
-assert.equal(strictCodex.length, 1);
-assert.equal(strictCodex[0]!.kind, "weekly");
+assert.equal(strictCodex.length, 2, "weekly + live codex_rate_limits accepted; unsupported/unknown skipped");
+assert.equal(strictCodex.find((r) => r.kind === "weekly")?.count, 1);
+assert.equal(strictCodex.find((r) => r.kind === "full")?.count, 1);
 
 const strictClaude = parseClaudeResetCredits(
   {

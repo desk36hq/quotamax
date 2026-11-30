@@ -50,7 +50,7 @@ const VALID_KINDS = new Set<string>(["5h", "weekly", "full", "fable"]);
 
 const CODEX_WEEKLY_TYPES = new Set(["weekly", "week", "weekly_reset", "secondary"]);
 const CODEX_SHORT_TYPES = new Set(["5h", "5h_session", "five_hour", "session", "primary"]);
-const CODEX_FULL_TYPES = new Set(["full", "all", "full_reset"]);
+const CODEX_FULL_TYPES = new Set(["full", "all", "full_reset", "codex_rate_limits"]);
 
 const CLAUDE_WEEKLY_POOL_CLEARS = new Set(["seven_day", "weekly"]);
 
@@ -250,6 +250,7 @@ export function parseCodexResetCredits(body: unknown, nowMs: number): BankedRese
   for (const raw of body.credits) {
     if (!isObj(raw)) continue;
     if (raw.status !== "available") continue;
+    if (raw.is_supported_by_plan === false) continue;
 
     const exp = parseTimestampSafe(raw.expires_at);
     if (exp.present && exp.ms === null) continue; // malformed or out-of-range expiry -> skip row
