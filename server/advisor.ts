@@ -1205,28 +1205,34 @@ export class QuotaAdvisorService {
         rawMsg.split(/\r?\n/)[0]?.slice(0, 200) || `Failed to read ${this.quotaSource.displayName}`;
       const currentAccountKey = this.bankedResets.getAccountIdentityKey();
       // Recompute the entire fallback snapshot (pools, modes, advice, recommendations) from retained
-      // observations at errMs so crossed deadlines never leave stale HAMMER modes, bonuses, or burn advice.
-      const fallback: QuotaAdvisorSnapshot =
-        this.latestInputs && this.latestInputs.accountKey === currentAccountKey
-          ? this.buildSnapshot(
-              this.loadCatalog(),
-              this.latestInputs.reports,
-              this.latestInputs.bankedByPool,
-              this.latestInputs.hasAaKey,
-              errMs,
-              msg,
-              false
-            ).snapshot
-          : {
-              generatedAt: errIso,
-              lastPolledAt: errIso,
-              pollIntervalMs: POLL_INTERVAL_MS,
-              catalogUpdatedAt: "-",
-              hasAaKey: false,
-              error: msg,
-              pools: [],
-              recommendations: { quick: [], standard: [], hard: [], frontier: [] },
-            };
+      // usage reports + CURRENT banked reset inventory so manual add/consume/delete mutations and
+      // crossed deadlines are immediately reflected even during a quota-source outage.
+      let fallback: QuotaAdvisorSnapshot;
+      if (this.latestInputs && this.latestInputs.accountKey === currentAccountKey) {
+        const freshBankedByPool = await this.bankedResets
+          .getByPool(false, errMs)
+          .catch(() => this.latestInputs!.bankedByPool);
+        fallback = this.buildSnapshot(
+          this.loadCatalog(),
+          this.latestInputs.reports,
+          freshBankedByPool,
+          this.latestInputs.hasAaKey,
+          errMs,
+          msg,
+          false
+        ).snapshot;
+      } else {
+        fallback = {
+          generatedAt: errIso,
+          lastPolledAt: errIso,
+          pollIntervalMs: POLL_INTERVAL_MS,
+          catalogUpdatedAt: "-",
+          hasAaKey: false,
+          error: msg,
+          pools: [],
+          recommendations: { quick: [], standard: [], hard: [], frontier: [] },
+        };
+      }
       if (seq >= this.pollSeq && currentAccountKey === requestedAccountKey) {
         this.latest = fallback;
         this.latestAccountKey = currentAccountKey;

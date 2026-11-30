@@ -769,6 +769,30 @@ try {
   assert.ok(!codexFb.reason.includes("Burn"), "expired burn credit must not remain in pool reason");
   const codexRecFb = snapBurnFallback.recommendations.hard.find((m) => m.pool === "codex")!;
   assert.ok(codexRecFb.urgencyBonus < 10, "expired burn credit must not retain +34 urgency bonus");
+
+  // consumeBankedReset during a quota-source outage must immediately return 0 credits and null advice
+  failSource = false;
+  codexUsedForBurn = 100;
+  const snapManualAdded = await burnSvc.addBankedReset({
+    pool: "codex",
+    kind: "weekly",
+    count: 1,
+    expiresAt: null,
+  });
+  const addedManualId = snapManualAdded.pools.find((p) => p.pool === "codex")!.bankedResets![0]!.id;
+  assert.equal(snapManualAdded.pools.find((p) => p.pool === "codex")?.resetAdvice?.action, "pop_now");
+  failSource = true;
+  const snapConsumedOffline = await burnSvc.consumeBankedReset(addedManualId, 1);
+  assert.equal(
+    snapConsumedOffline.pools.find((p) => p.pool === "codex")?.bankedResets?.length ?? 0,
+    0,
+    "consumeBankedReset during quota outage must return 0 credits immediately"
+  );
+  assert.equal(
+    snapConsumedOffline.pools.find((p) => p.pool === "codex")?.resetAdvice,
+    null,
+    "consumeBankedReset during quota outage must clear pop_now immediately"
+  );
 } finally {
   globalThis.fetch = origFetch;
   if (origCodexHome === undefined) delete process.env.CODEX_HOME;
