@@ -8,12 +8,12 @@
  */
 
 import { exec, execFile } from "node:child_process";
-import { access, lstat, mkdir, readlink, symlink, unlink } from "node:fs/promises";
+import { access, lstat, mkdir, readdir, readlink, stat, symlink, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
-const PLUGIN_ID = "quota-advisor";
+const PLUGIN_IDS = new Set(["quotamax", "quota-advisor"]);
 const SKILL_FOLDERS = [".agents", ".claude", ".codex"] as const;
 
 export type SkillVariant = "none" | "standard" | "pro";
@@ -94,22 +94,83 @@ function paseoCommandCandidates(): string[] {
 
 function askPaseo(cli: string) {
   return process.platform === "win32"
-    ? promisify(exec)(`"${cli}" plugin ls ${PLUGIN_ID} --json`)
-    : promisify(execFile)(cli, ["plugin", "ls", PLUGIN_ID, "--json"]);
+    ? promisify(exec)(`"${cli}" plugin ls --json`)
+    : promisify(execFile)(cli, ["plugin", "ls", "--json"]);
+}
+
+async function hasBundledSkills(dir: string): Promise<boolean> {
+  try {
+    await access(join(dir, "skills", "quotamax", "SKILL.md"));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function findPluginDirectoryFromFilesystem(home = homedir()): Promise<string | null> {
+  const pluginsRoot = join(home, ".paseo", "plugins");
+  let entries: string[];
+  try {
+    entries = await readdir(pluginsRoot);
+  } catch {
+    return null;
+  }
+
+  // Prefer quotamax / quota-advisor folders first, then any folder containing skills/quotamax/SKILL.md
+  const ordered = [
+    ...entries.filter((e) => PLUGIN_IDS.has(e)),
+    ...entries.filter((e) => !PLUGIN_IDS.has(e)),
+  ];
+
+  const candidates: Array<{ dir: string; mtimeMs: number }> = [];
+  for (const name of ordered) {
+    const base = join(pluginsRoot, name);
+    if (await hasBundledSkills(base)) {
+      const st = await stat(base).catch(() => null);
+      candidates.push({ dir: base, mtimeMs: st?.mtimeMs ?? 0 });
+      continue;
+    }
+    const children = await readdir(base).catch(() => [] as string[]);
+    for (const child of children) {
+      for (const rel of [join(base, child, "checkout"), join(base, child)]) {
+        if (await hasBundledSkills(rel)) {
+          const st = await stat(rel).catch(() => null);
+          candidates.push({ dir: rel, mtimeMs: st?.mtimeMs ?? 0 });
+        }
+      }
+    }
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return candidates[0]?.dir ?? null;
 }
 
 export async function findPluginDirectory(): Promise<string> {
   for (const cli of paseoCommandCandidates()) {
     try {
       const { stdout } = await askPaseo(cli);
-      const parsed = JSON.parse(stdout) as Array<{ id?: string; path?: string }>;
-      const entry = parsed.find((p) => p.id === PLUGIN_ID);
-      if (entry?.path) return entry.path;
+      const parsed = JSON.parse(stdout) as Array<{ id?: string; name?: string; path?: string }>;
+      const entry =
+        parsed.find((p) => p.id && PLUGIN_IDS.has(p.id) && p.path) ??
+        parsed.find((p) => p.name === "QuotaMax" && p.path);
+      if (entry?.path && (await hasBundledSkills(entry.path))) {
+        return entry.path;
+      }
+      // Fallback: check any listed plugin whose path actually holds our bundled skills
+      for (const p of parsed) {
+        if (p.path && (await hasBundledSkills(p.path))) {
+          return p.path;
+        }
+      }
     } catch {
       // Try next candidate
     }
   }
-  throw new Error("Could not ask Paseo where QuotaMax is installed.");
+
+  // Fallback when running under a desktop app whose PATH omits the paseo CLI
+  const fsHit = await findPluginDirectoryFromFilesystem();
+  if (fsHit) return fsHit;
+
+  throw new Error("Could not find where QuotaMax is installed.");
 }
 
 async function hasLegacyQuotaAdvisorSkill(home = homedir()): Promise<boolean> {
