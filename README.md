@@ -184,7 +184,7 @@ orca plugin open desk36hq.quotamax --panel quotamax
 **Post-install notes for agents (both hosts):**
 - **No API keys required** to start. Quota pacing reads the host's usage data (`paseo usage --json` on Paseo, `orca account list --json` on Orca); cost estimates read local session logs (`~/.claude/projects`, `~/.codex/sessions`, `~/.gemini/antigravity-cli/conversations`, `~/.pi/agent/sessions`).
 - **No external runtime dependencies** (e.g. LiteLLM is *not* installed — only its public GitHub pricing JSON is fetched once per 24h, with automatic fallback to `https://openrouter.ai/api/v1/models` and built-in rates).
-- **Optional Artificial Analysis sync:** the user can add a free key from `https://artificialanalysis.ai/insights` — Paseo: **Settings → QuotaMax** (or `ARTIFICIAL_ANALYSIS_API_KEY` in the daemon's environment); Orca: **QuotaMax panel → gear button** only, because Orca plugins don't see the shell's environment variables.
+- **Optional Artificial Analysis sync:** the user can add a free key from `https://artificialanalysis.ai/api-reference` (benchmark data attributed to [artificialanalysis.ai](https://artificialanalysis.ai/)) — Paseo: **Settings → QuotaMax** (or `ARTIFICIAL_ANALYSIS_API_KEY` in the daemon's environment); Orca: **QuotaMax panel → gear button** only, because Orca plugins don't see the shell's environment variables.
 
 ---
 

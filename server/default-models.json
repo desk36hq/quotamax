@@ -46,6 +46,13 @@
       "shortWindowId": "five_hour",
       "paseoProvider": "pi",
       "sourceIds": ["zai"],
+      "peakSchedule": {
+        "peakMultiplier": 2.0,
+        "windowLabel": "Mon–Fri 14:00–18:00 UTC+8",
+        "windows": [
+          { "days": [1, 2, 3, 4, 5], "startUtc": "06:00", "endUtc": "10:00" }
+        ]
+      },
       "hosts": ["paseo", "orca"]
     },
     "alibaba": {
