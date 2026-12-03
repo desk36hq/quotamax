@@ -45,3 +45,4 @@ If your current pool enters a `PEAK` window mid-task:
   - Their active pool's 5h window is ≥ 90% (`THROTTLED_5H` imminent), or
   - Any pool has a `RESET:` alert for an expiring banked reset credit.
 - Keep `refresh: false` (default 20s cache) during normal orchestration; only pass `refresh: true` after a heavy burst or when the user asks for a live check.
+- Don't call `quotamax_my_quota` and `quotamax_all_quotas` together — `quotamax_all_quotas` already includes your own pool (only use `quotamax_my_quota` when checking yourself alone or computing `cachedTokens` peak breakeven).

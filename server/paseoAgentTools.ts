@@ -135,24 +135,6 @@ export function createQuotaMaxAgentTools(service: QuotaAdvisorService): AgentToo
 
       return {
         text: lines.join("\n"),
-        structuredContent: {
-          agentProvider: context.agent.provider,
-          agentModel: modelId,
-          generatedAt: snapshot.generatedAt,
-          pools: matching.map((p) => ({
-            pool: p.pool,
-            label: p.label,
-            planLabel: p.planLabel,
-            mode: p.mode,
-            reason: p.reason,
-            weekly: p.weekly,
-            short: p.short,
-            burn: p.burn,
-            bankedResets: p.bankedResets ?? [],
-            resetAdvice: p.resetAdvice ?? null,
-            peak: p.peak ?? null,
-          })),
-        },
       };
     },
   });
@@ -190,11 +172,6 @@ export function createQuotaMaxAgentTools(service: QuotaAdvisorService): AgentToo
       ];
       return {
         text: lines.join("\n"),
-        structuredContent: {
-          task,
-          generatedAt: snapshot.generatedAt,
-          recommendations: recs,
-        },
       };
     },
   });
@@ -218,11 +195,6 @@ export function createQuotaMaxAgentTools(service: QuotaAdvisorService): AgentToo
       }
       return {
         text: lines.join("\n") || "No tracked quota pools available.",
-        structuredContent: {
-          generatedAt: snapshot.generatedAt,
-          trackedPools: tracked,
-          ...(input.includeUntracked ? { untrackedPools: untracked.map((p) => ({ pool: p.pool, label: p.label, reason: p.reason })) } : {}),
-        },
       };
     },
   });
