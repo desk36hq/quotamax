@@ -16,7 +16,7 @@ import type {
   TaskTier,
   WindowStats,
 } from "../shared/types";
-import { BankedResetManager, computeResetAdvice } from "./bankedResets";
+import { BankedResetManager, computeResetAdvice, isWindowStale } from "./bankedResets";
 import type { QuotaSource, UsageReportEntry, UsageWindowRaw } from "./quotaSource";
 
 const AA_ENDPOINTS = [
@@ -259,25 +259,32 @@ function parseWindow(
   const hasUsed = typeof win.usedPct === "number" && Number.isFinite(win.usedPct);
   const hasRem = typeof win.remainingPct === "number" && Number.isFinite(win.remainingPct);
   if (!hasUsed && !hasRem) return null;
-  const usedPct = hasUsed ? win.usedPct! : 100 - win.remainingPct!;
-  const remainingPct = hasRem ? win.remainingPct! : 100 - usedPct;
+  // Normalize from one canonical percentage into [0, 100] and round once so usedPct + remainingPct === 100
+  const rawUsed = clamp(hasUsed ? win.usedPct! : 100 - win.remainingPct!, 0, 100);
+  const usedPct = Number(rawUsed.toFixed(1));
+  const remainingPct = Number((100 - usedPct).toFixed(1));
   const durationSec = win.durationSeconds || fallbackDurationSec;
   const windowHours = durationSec / 3600;
   const parsedReset = win.resetsAt ? Date.parse(win.resetsAt) : NaN;
   const resetsAtMs = Number.isFinite(parsedReset) ? parsedReset : null;
-  const remainingHours = resetsAtMs != null ? Math.max(0.05, (resetsAtMs - nowMs) / 3_600_000) : null;
+  const isStale = resetsAtMs != null && resetsAtMs <= nowMs;
+  const rawRemainingHours =
+    resetsAtMs != null ? (isStale ? 0 : (resetsAtMs - nowMs) / 3_600_000) : null;
+  // Floor only inside rate arithmetic (never for stale/past resets or deadline ordering)
+  const rateHours =
+    rawRemainingHours != null && !isStale ? Math.max(0.05, rawRemainingHours) : null;
   const timeRemainingFrac =
-    remainingHours != null ? clamp(remainingHours / windowHours, 0.001, 1.0) : null;
+    rateHours != null ? clamp(rateHours / windowHours, 0.001, 1.0) : null;
   const quotaRemainingFrac = clamp(remainingPct / 100, 0, 1);
   const pace = timeRemainingFrac != null ? quotaRemainingFrac / timeRemainingFrac : null;
-  const requiredPctPerHr = remainingHours != null ? remainingPct / remainingHours : null;
+  const requiredPctPerHr = rateHours != null ? remainingPct / rateHours : null;
   return {
     id: win.id,
     label: win.label || win.id,
     usedPct: Number(usedPct.toFixed(1)),
     remainingPct: Number(remainingPct.toFixed(1)),
     resetsAt: win.resetsAt || null,
-    remainingHours: remainingHours != null ? Number(remainingHours.toFixed(2)) : null,
+    remainingHours: rawRemainingHours != null ? Number(rawRemainingHours.toFixed(2)) : null,
     windowHours: Number(windowHours.toFixed(1)),
     pace: pace != null ? Number(pace.toFixed(2)) : null,
     requiredPctPerHr: requiredPctPerHr != null ? Number(requiredPctPerHr.toFixed(2)) : null,
@@ -454,7 +461,8 @@ function scoreModelForTask(
   model: CatalogModel,
   poolState: PoolStatus,
   task: TaskTier,
-  modelLimit?: ModelLimit
+  modelLimit?: ModelLimit,
+  modelUrgencyBonus = 0
 ): ModelRecommendation {
   const iq = 0.45 * model.intelligence + 0.55 * model.coding;
   const eff = model.efficiency;
@@ -525,7 +533,8 @@ function scoreModelForTask(
   }
 
   const fitScore = wIq * iq + wEff * eff + penalty + hammerUpgradeBonus;
-  const totalScore = fitScore + poolState.urgencyBonus;
+  const effectiveUrgency = poolState.urgencyBonus + modelUrgencyBonus;
+  const totalScore = fitScore + effectiveUrgency;
 
   let thinkingKey =
     mode === "HAMMER"
@@ -555,7 +564,7 @@ function scoreModelForTask(
     quotaCost: model.quotaCost,
     recommendedThinking,
     fitScore: Number(fitScore.toFixed(1)),
-    urgencyBonus: poolState.urgencyBonus,
+    urgencyBonus: Number(effectiveUrgency.toFixed(2)),
     totalScore: Number(totalScore.toFixed(1)),
     notes: modelLimit ? `${modelLimit.note}. ${model.notes}` : model.notes,
   };
@@ -571,7 +580,15 @@ export class QuotaAdvisorService {
   private readonly fallbackCatalogPaths: string[];
   private readonly bankedResets: BankedResetManager;
   private latest: QuotaAdvisorSnapshot | null = null;
-  private inflight: Promise<QuotaAdvisorSnapshot> | null = null;
+  private latestAccountKey: string | null = null;
+  private latestNextDeadlineMs: number | null = null;
+  private latestInputs: {
+    accountKey: string;
+    reports: UsageReportEntry[];
+    bankedByPool: Map<string, BankedResetEntry[]>;
+    hasAaKey: boolean;
+  } | null = null;
+  private inflight: { key: string; promise: Promise<QuotaAdvisorSnapshot> } | null = null;
   private syncInflight: Promise<SyncAaResult> | null = null;
   private pollSeq = 0;
   private abortController = new AbortController();
@@ -656,10 +673,18 @@ export class QuotaAdvisorService {
     this.listeners.clear();
   }
 
+  private isLatestReusable(nowMs: number, accountKey = this.bankedResets.getAccountIdentityKey()): boolean {
+    if (!this.latest || this.latest.error) return false;
+    if (this.latestAccountKey !== accountKey) return false;
+    if (nowMs - Date.parse(this.latest.lastPolledAt) >= 20_000) return false;
+    if (this.latestNextDeadlineMs != null && nowMs >= this.latestNextDeadlineMs) return false;
+    return true;
+  }
+
   subscribe(listener: (snapshot: QuotaAdvisorSnapshot) => void): () => void {
     this.listeners.add(listener);
-    if (this.latest) {
-      listener(this.latest);
+    if (this.isLatestReusable(Date.now())) {
+      listener(this.latest!);
     } else {
       void this.poll(false).catch(() => {});
     }
@@ -669,8 +694,8 @@ export class QuotaAdvisorService {
   }
 
   async getSnapshot(refresh = false): Promise<QuotaAdvisorSnapshot> {
-    if (!refresh && this.latest && Date.now() - Date.parse(this.latest.lastPolledAt) < 20_000) {
-      return this.latest;
+    if (!refresh && this.isLatestReusable(Date.now())) {
+      return this.latest!;
     }
     return this.poll(refresh);
   }
@@ -829,12 +854,15 @@ export class QuotaAdvisorService {
   }
 
   private async poll(refresh: boolean): Promise<QuotaAdvisorSnapshot> {
-    if (this.inflight && !refresh) return this.inflight;
-    const run = this.computeSnapshot(refresh).finally(() => {
-      if (this.inflight === run) this.inflight = null;
+    const accountKey = this.bankedResets.getAccountIdentityKey();
+    if (this.inflight && !refresh && this.inflight.key === accountKey) {
+      return this.inflight.promise;
+    }
+    const promise = this.computeSnapshot(refresh, accountKey).finally(() => {
+      if (this.inflight?.promise === promise) this.inflight = null;
     });
-    this.inflight = run;
-    return run;
+    this.inflight = { key: accountKey, promise };
+    return promise;
   }
 
   private recordSample(poolKey: string, nowMs: number, shortWin: WindowStats | null, weeklyWin: WindowStats | null): PoolSample[] {
@@ -852,220 +880,318 @@ export class QuotaAdvisorService {
     return pruned;
   }
 
-  private async computeSnapshot(refresh: boolean): Promise<QuotaAdvisorSnapshot> {
-    const seq = ++this.pollSeq;
-    const nowMs = Date.now();
+  private buildSnapshot(
+    catalog: ModelCatalog,
+    reports: UsageReportEntry[],
+    bankedByPool: Map<string, BankedResetEntry[]>,
+    hasAaKey: boolean,
+    nowMs: number,
+    error: string | null,
+    recordSamples: boolean
+  ): { snapshot: QuotaAdvisorSnapshot; nextDeadlineMs: number | null } {
     const nowIso = new Date(nowMs).toISOString();
+    let nextDeadlineMs: number | null = null;
+    const noteDeadline = (iso: string | null | undefined) => {
+      if (!iso) return;
+      const ms = Date.parse(iso);
+      if (Number.isFinite(ms) && ms > nowMs) {
+        nextDeadlineMs = nextDeadlineMs == null ? ms : Math.min(nextDeadlineMs, ms);
+      }
+    };
 
-    try {
-      const catalog = this.loadCatalog();
-      const [reports, bankedByPool]: [UsageReportEntry[], Map<string, BankedResetEntry[]>] =
-        await Promise.all([
-          this.quotaSource.fetch(refresh, this.abortController.signal),
-          this.bankedResets.getByPool(refresh, nowMs),
-        ]);
-
-      const rawWindowsByPool = new Map<string, UsageWindowRaw[]>();
-      const pools: PoolStatus[] = Object.entries(catalog.pools).map(([poolKey, cfg]) => {
-        const poolBanked = bankedByPool.get(poolKey) ?? [];
-        const entry = findPoolEntry(reports, cfg);
-        if (!entry || entry.defaultEnabled === false || entry.report?.status !== "available") {
-          const { advice } = computeResetAdvice(poolBanked, null, null);
+    const rawWindowsByPool = new Map<string, UsageWindowRaw[]>();
+    const fableBoostByPool = new Map<string, number>();
+    const pools: PoolStatus[] = Object.entries(catalog.pools).map(([poolKey, cfg]) => {
+      // Prune any banked credit expired at nowMs
+      const poolBanked = (bankedByPool.get(poolKey) ?? [])
+        .filter((e) => !e.expiresAt || Date.parse(e.expiresAt) > nowMs)
+        .map((e) => {
+          noteDeadline(e.expiresAt);
           return {
-            pool: poolKey,
-            label: cfg.label,
-            planLabel: null,
-            paseoProvider: cfg.paseoProvider,
-            tracked: false,
-            mode: "UNTRACKED",
-            urgencyBonus: -999,
-            shortCaution: false,
-            reason: entry
-              ? `Status: ${entry.report?.status || "disabled"}${entry.report?.message ? ` — ${entry.report.message}` : ""}`
-              : `Not reported by ${this.quotaSource.name}`,
-            weekly: null,
-            short: null,
-            burn: {
-              sampleCount: 0,
-              windowMinutes: 0,
-              shortRatePctPerMin: null,
-              weeklyRatePctPerMin: null,
-              etaLabel: "Idle",
-              etaSeverity: "idle",
-              etaMinutes: null,
-              etaWindow: null,
-            },
-            bankedResets: poolBanked,
-            resetAdvice: advice,
+            ...e,
+            remainingHours: e.expiresAt
+              ? Number(Math.max(0, (Date.parse(e.expiresAt) - nowMs) / 3_600_000).toFixed(2))
+              : e.remainingHours,
           };
-        }
+        });
+      const entry = findPoolEntry(reports, cfg);
+      if (!entry || entry.defaultEnabled === false || entry.report?.status !== "available") {
+        const { advice } = computeResetAdvice(poolBanked, null, null, null, nowMs);
+        return {
+          pool: poolKey,
+          label: cfg.label,
+          planLabel: null,
+          paseoProvider: cfg.paseoProvider,
+          tracked: false,
+          mode: "UNTRACKED",
+          urgencyBonus: -999,
+          shortCaution: false,
+          reason: entry
+            ? `Status: ${entry.report?.status || "disabled"}${entry.report?.message ? ` — ${entry.report.message}` : ""}`
+            : `Not reported by ${this.quotaSource.name}`,
+          weekly: null,
+          short: null,
+          burn: {
+            sampleCount: 0,
+            windowMinutes: 0,
+            shortRatePctPerMin: null,
+            weeklyRatePctPerMin: null,
+            etaLabel: "Idle",
+            etaSeverity: "idle",
+            etaMinutes: null,
+            etaWindow: null,
+          },
+          bankedResets: poolBanked,
+          resetAdvice: advice,
+        };
+      }
 
-        const windows = entry.report.windows || [];
-        rawWindowsByPool.set(poolKey, windows);
-        const weekly = parseWindow(
-          pickWindow(windows, [cfg.weeklyWindowId, ...(cfg.weeklyWindowIds ?? [])]),
-          nowMs,
-          cfg.weeklyWindowSeconds ?? 604_800
-        );
-        const short = parseWindow(
-          pickWindow(windows, [cfg.shortWindowId, ...(cfg.shortWindowIds ?? [])]),
-          nowMs,
-          18_000
-        );
+      const windows = entry.report.windows || [];
+      rawWindowsByPool.set(poolKey, windows);
+      const weekly = parseWindow(
+        pickWindow(windows, [cfg.weeklyWindowId, ...(cfg.weeklyWindowIds ?? [])]),
+        nowMs,
+        cfg.weeklyWindowSeconds ?? 604_800
+      );
+      const short = parseWindow(
+        pickWindow(windows, [cfg.shortWindowId, ...(cfg.shortWindowIds ?? [])]),
+        nowMs,
+        18_000
+      );
+      const fableWin =
+        poolKey === "claude"
+          ? parseWindow(
+              pickWindow(windows, ["weekly_model_fable"]),
+              nowMs,
+              cfg.weeklyWindowSeconds ?? 604_800
+            )
+          : null;
+      noteDeadline(weekly?.resetsAt);
+      noteDeadline(short?.resetsAt);
+      noteDeadline(fableWin?.resetsAt);
 
-        const samples = this.recordSample(poolKey, nowMs, short, weekly);
-        const burn = estimateBurn(samples, nowMs, short, weekly);
+      const samples = recordSamples
+        ? this.recordSample(poolKey, nowMs, short, weekly)
+        : (this.history.get(poolKey) ?? []);
+      const burn = estimateBurn(samples, nowMs, short, weekly);
 
-        if (!weekly && !short) {
-          const { advice } = computeResetAdvice(poolBanked, null, null);
-          return {
-            pool: poolKey,
-            label: cfg.label,
-            planLabel: entry.report.planLabel || null,
-            paseoProvider: cfg.paseoProvider,
-            tracked: false,
-            mode: "UNTRACKED",
-            urgencyBonus: -999,
-            shortCaution: false,
-            reason: "No quota windows reported",
-            weekly: null,
-            short: null,
-            burn,
-            bankedResets: poolBanked,
-            resetAdvice: advice,
-          };
-        }
-
-        const primary = weekly || short!;
-        const pace = primary.pace ?? 1.0;
-        const remPct = primary.remainingPct;
-        const remHrs = primary.remainingHours ?? primary.windowHours;
-
-        let mode: BurnMode = "BALANCED";
-        let urgencyBonus = 0;
-        let shortCaution = false;
-        let shortActiveBonus = 0;
-        let reason = "";
-
-        if (short && short.remainingPct <= 5) {
-          mode = "THROTTLED_5H";
-          urgencyBonus = -60;
-          reason = `5h window nearly exhausted (${short.remainingPct}% left; resets in ${formatDuration(short.remainingHours)})`;
-        } else if (remPct <= 5) {
-          mode = "EXHAUSTED";
-          urgencyBonus = -60;
-          reason = `Weekly quota nearly exhausted (${remPct}% left; resets in ${formatDuration(remHrs)})`;
-        } else if (remPct >= 15 && (pace >= 2.0 || (remHrs <= 12 && remPct >= 25))) {
-          mode = "HAMMER";
-          urgencyBonus = 24 + Math.min(18, Math.log2(Math.max(1, pace)) * 5);
-          reason = `${remPct}% left with ${formatDuration(remHrs)} to reset (${pace.toFixed(1)}x ratio — use it or lose it)`;
-        } else if (remPct >= 15 && pace >= 1.25) {
-          mode = "PUSH";
-          urgencyBonus = 10 + Math.min(14, (pace - 1.0) * 14);
-          reason = `${remPct}% left with ${formatDuration(remHrs)} to reset (${pace.toFixed(2)}x ratio — surplus headroom)`;
-        } else if (pace >= 0.85) {
-          mode = "BALANCED";
-          urgencyBonus = (pace - 1.0) * 10;
-          reason = `On pace (${remPct}% left, resets in ${formatDuration(remHrs)}, ${pace.toFixed(2)}x)`;
-        } else {
-          mode = "CONSERVE";
-          urgencyBonus = -10 - Math.min(14, (0.85 - pace) * 20);
-          reason = `Burning ahead of pace (${primary.usedPct}% used with ${formatDuration(remHrs)} left, ${pace.toFixed(2)}x)`;
-        }
-
-        if (short && short.remainingPct > 5 && short.remainingPct <= 15) {
-          shortCaution = true;
-          reason += `; 5h caution (${short.remainingPct}% left)`;
-        } else if (
-          short &&
-          short.usedPct > 0 &&
-          short.remainingPct >= 40 &&
-          short.remainingHours != null &&
-          short.remainingHours <= 2
-        ) {
-          shortActiveBonus = 4;
-          reason += `; active 5h block resets in ${formatDuration(short.remainingHours)}`;
-        }
-
-        const fableWin =
-          poolKey === "claude"
-            ? parseWindow(
-                pickWindow(windows, ["weekly_model_fable"]),
-                nowMs,
-                cfg.weeklyWindowSeconds ?? 604_800
-              )
-            : null;
-        const {
-          advice: resetAdvice,
-          forceHammer,
-          urgencyBoost,
-        } = computeResetAdvice(poolBanked, weekly, short, fableWin);
-
-        if (forceHammer && mode !== "THROTTLED_5H" && mode !== "EXHAUSTED") {
-          mode = "HAMMER";
-          urgencyBonus = Math.max(urgencyBonus, urgencyBoost);
-          if (resetAdvice) {
-            reason = `${resetAdvice.headline} (${reason})`;
-          }
-        }
-
+      if (!weekly && !short) {
+        const { advice } = computeResetAdvice(poolBanked, null, null, fableWin, nowMs);
         return {
           pool: poolKey,
           label: cfg.label,
           planLabel: entry.report.planLabel || null,
           paseoProvider: cfg.paseoProvider,
-          tracked: true,
-          mode,
-          urgencyBonus: Number((urgencyBonus + shortActiveBonus).toFixed(2)),
-          shortCaution,
-          reason,
-          weekly,
-          short,
+          tracked: false,
+          mode: "UNTRACKED",
+          urgencyBonus: -999,
+          shortCaution: false,
+          reason: fableWin
+            ? "Pool weekly/5h windows missing (Fable limit reported)"
+            : "No quota windows reported",
+          weekly: null,
+          short: null,
           burn,
           bankedResets: poolBanked,
-          resetAdvice,
+          resetAdvice: advice,
         };
-      });
-
-      const poolMap = new Map(pools.map((p) => [p.pool, p]));
-      const eligibleModels = catalog.models.filter((m) => poolMap.get(m.pool)?.tracked);
-
-      // Models with a limit of their own inside the pool (e.g. Claude's weekly Fable limit).
-      const modelLimits = new Map<CatalogModel, ModelLimit>();
-      for (const m of eligibleModels) {
-        if (!m.modelWindowId) continue;
-        const cfg = catalog.pools[m.pool];
-        const stats = parseWindow(
-          pickWindow(rawWindowsByPool.get(m.pool) ?? [], [m.modelWindowId]),
-          nowMs,
-          cfg?.weeklyWindowSeconds ?? 604_800
-        );
-        const limit = stats ? modelLimitFrom(stats, m) : null;
-        if (limit) modelLimits.set(m, limit);
       }
 
-      const recommendations = {} as Record<TaskTier, ModelRecommendation[]>;
-      for (const t of VALID_TASKS) {
-        recommendations[t] = eligibleModels
-          .map((m) => scoreModelForTask(m, poolMap.get(m.pool)!, t, modelLimits.get(m)))
-          .sort((a, b) => b.totalScore - a.totalScore);
+      const primary = weekly || short!;
+      const primaryStale = isWindowStale(primary, nowMs);
+      const shortStale = isWindowStale(short, nowMs);
+      const pace = primary.pace ?? 1.0;
+      const remPct = primary.remainingPct;
+      const remHrs = primary.remainingHours;
+      const remText = remHrs != null ? formatDuration(remHrs) : "unknown";
+      const shortRemText = short?.remainingHours != null ? formatDuration(short.remainingHours) : "unknown";
+      const primaryName =
+        primary.id === "monthly" || primary.windowHours >= 600
+          ? "Monthly"
+          : primary.label || "Weekly";
+
+      let mode: BurnMode = "BALANCED";
+      let urgencyBonus = 0;
+      let shortCaution = false;
+      let shortActiveBonus = 0;
+      let reason = "";
+
+      if (short && !shortStale && short.remainingPct <= 5) {
+        mode = "THROTTLED_5H";
+        urgencyBonus = -60;
+        reason = `5h window nearly exhausted (${short.remainingPct}% left; resets in ${shortRemText})`;
+      } else if (primaryStale) {
+        mode = "BALANCED";
+        urgencyBonus = 0;
+        reason = `${primaryName} quota reading stale — refresh pending`;
+      } else if (remPct <= 5) {
+        mode = "EXHAUSTED";
+        urgencyBonus = -60;
+        reason = `${primaryName} quota nearly exhausted (${remPct}% left; resets in ${remText})`;
+      } else if (
+        remPct >= 15 &&
+        (pace >= 2.0 || (remHrs != null && remHrs > 0 && remHrs <= 12 && remPct >= 25))
+      ) {
+        mode = "HAMMER";
+        urgencyBonus = 24 + Math.min(18, Math.log2(Math.max(1, pace)) * 5);
+        reason = `${remPct}% left with ${remText} to reset (${pace.toFixed(1)}x ratio — use it or lose it)`;
+      } else if (remPct >= 15 && pace >= 1.25) {
+        mode = "PUSH";
+        urgencyBonus = 10 + Math.min(14, (pace - 1.0) * 14);
+        reason = `${remPct}% left with ${remText} to reset (${pace.toFixed(2)}x ratio — surplus headroom)`;
+      } else if (pace >= 0.85) {
+        mode = "BALANCED";
+        urgencyBonus = (pace - 1.0) * 10;
+        reason = `On pace (${remPct}% left, resets in ${remText}, ${pace.toFixed(2)}x)`;
+      } else {
+        mode = "CONSERVE";
+        urgencyBonus = -10 - Math.min(14, (0.85 - pace) * 20);
+        reason = `Burning ahead of pace (${primary.usedPct}% used with ${remText} left, ${pace.toFixed(2)}x)`;
       }
 
-      const settings = await this.readSettings();
-      const hasAaKey = Boolean(resolveAaApiKey(settings));
+      if (short && !shortStale && short.remainingPct > 5 && short.remainingPct <= 15) {
+        shortCaution = true;
+        reason += `; 5h caution (${short.remainingPct}% left)`;
+      } else if (
+        short &&
+        !shortStale &&
+        short.usedPct > 0 &&
+        short.remainingPct >= 40 &&
+        short.remainingHours != null &&
+        short.remainingHours > 0 &&
+        short.remainingHours <= 2
+      ) {
+        shortActiveBonus = 4;
+        reason += `; active 5h block resets in ${formatDuration(short.remainingHours)}`;
+      }
 
-      const snapshot: QuotaAdvisorSnapshot = {
+      const {
+        advice: resetAdvice,
+        forceHammer,
+        urgencyBoost,
+        boostScope,
+      } = computeResetAdvice(poolBanked, weekly, short, fableWin, nowMs);
+
+      if (forceHammer && !primaryStale && mode !== "THROTTLED_5H" && mode !== "EXHAUSTED") {
+        if (boostScope === "pool") {
+          mode = "HAMMER";
+          urgencyBonus = Math.max(urgencyBonus, urgencyBoost);
+          if (resetAdvice) {
+            reason = `${resetAdvice.headline} (${reason})`;
+          }
+        } else if (boostScope === "fable") {
+          fableBoostByPool.set(poolKey, urgencyBoost);
+        }
+      }
+
+      return {
+        pool: poolKey,
+        label: cfg.label,
+        planLabel: entry.report.planLabel || null,
+        paseoProvider: cfg.paseoProvider,
+        tracked: true,
+        mode,
+        urgencyBonus: Number((urgencyBonus + shortActiveBonus).toFixed(2)),
+        shortCaution,
+        reason,
+        weekly,
+        short,
+        burn,
+        bankedResets: poolBanked,
+        resetAdvice,
+      };
+    });
+
+    const poolMap = new Map(pools.map((p) => [p.pool, p]));
+    const eligibleModels = catalog.models.filter((m) => poolMap.get(m.pool)?.tracked);
+
+    // Models with a limit of their own inside the pool (e.g. Claude's weekly Fable limit).
+    const modelLimits = new Map<CatalogModel, ModelLimit>();
+    for (const m of eligibleModels) {
+      if (!m.modelWindowId) continue;
+      const cfg = catalog.pools[m.pool];
+      const stats = parseWindow(
+        pickWindow(rawWindowsByPool.get(m.pool) ?? [], [m.modelWindowId]),
+        nowMs,
+        cfg?.weeklyWindowSeconds ?? 604_800
+      );
+      noteDeadline(stats?.resetsAt);
+      const limit = stats && !isWindowStale(stats, nowMs) ? modelLimitFrom(stats, m) : null;
+      if (limit) modelLimits.set(m, limit);
+    }
+
+    const recommendations = {} as Record<TaskTier, ModelRecommendation[]>;
+    for (const t of VALID_TASKS) {
+      recommendations[t] = eligibleModels
+        .map((m) => {
+          const fableBoost =
+            m.modelWindowId && matchesWindowId("weekly_model_fable", m.modelWindowId)
+              ? (fableBoostByPool.get(m.pool) ?? 0)
+              : 0;
+          return scoreModelForTask(m, poolMap.get(m.pool)!, t, modelLimits.get(m), fableBoost);
+        })
+        .sort((a, b) => b.totalScore - a.totalScore);
+    }
+
+    return {
+      snapshot: {
         generatedAt: nowIso,
         lastPolledAt: nowIso,
         pollIntervalMs: POLL_INTERVAL_MS,
         catalogUpdatedAt: catalog.updatedAt,
         hasAaKey,
-        error: null,
+        error,
         pools,
         recommendations,
-      };
+      },
+      nextDeadlineMs,
+    };
+  }
+
+  private async computeSnapshot(
+    refresh: boolean,
+    requestedAccountKey = this.bankedResets.getAccountIdentityKey()
+  ): Promise<QuotaAdvisorSnapshot> {
+    const seq = ++this.pollSeq;
+    const fetchStartMs = Date.now();
+
+    try {
+      const catalog = this.loadCatalog();
+      const [reports, bankedByPool, settings]: [
+        UsageReportEntry[],
+        Map<string, BankedResetEntry[]>,
+        AdvisorSettingsValues,
+      ] = await Promise.all([
+        this.quotaSource.fetch(refresh, this.abortController.signal),
+        this.bankedResets.getByPool(refresh, fetchStartMs),
+        this.readSettings(),
+      ]);
+
+      // Use a single post-fetch clock after ALL awaits so deadlines & staleness are exact at delivery
+      const nowMs = Date.now();
+      const hasAaKey = Boolean(resolveAaApiKey(settings));
+      const { snapshot, nextDeadlineMs } = this.buildSnapshot(
+        catalog,
+        reports,
+        bankedByPool,
+        hasAaKey,
+        nowMs,
+        null,
+        true
+      );
+      const currentAccountKey = this.bankedResets.getAccountIdentityKey();
+      if (currentAccountKey !== requestedAccountKey) {
+        // Account switched while this poll was in flight — never return the superseded account's snapshot
+        if (this.isLatestReusable(Date.now(), currentAccountKey)) {
+          return this.latest!;
+        }
+        return this.poll(refresh);
+      }
       if (seq >= this.pollSeq) {
         this.latest = snapshot;
+        this.latestAccountKey = currentAccountKey;
+        this.latestNextDeadlineMs = nextDeadlineMs;
+        this.latestInputs = { accountKey: currentAccountKey, reports, bankedByPool, hasAaKey };
         for (const listener of this.listeners) {
           listener(snapshot);
         }
@@ -1075,20 +1201,52 @@ export class QuotaAdvisorService {
       const rawMsg = err instanceof Error ? err.message : String(err);
       const msg =
         rawMsg.split(/\r?\n/)[0]?.slice(0, 200) || `Failed to read ${this.quotaSource.displayName}`;
-      const fallback: QuotaAdvisorSnapshot = this.latest
-        ? { ...this.latest, lastPolledAt: nowIso, error: msg }
-        : {
-            generatedAt: nowIso,
-            lastPolledAt: nowIso,
-            pollIntervalMs: POLL_INTERVAL_MS,
-            catalogUpdatedAt: "-",
-            hasAaKey: false,
-            error: msg,
-            pools: [],
-            recommendations: { quick: [], standard: [], hard: [], frontier: [] },
-          };
+      const preAccountKey = this.bankedResets.getAccountIdentityKey();
+      const retainedInputs =
+        this.latestInputs && this.latestInputs.accountKey === preAccountKey
+          ? this.latestInputs
+          : null;
+      const freshBankedByPool = retainedInputs
+        ? await this.bankedResets
+            .getByPool(false, Date.now())
+            .catch(() => retainedInputs.bankedByPool)
+        : null;
+
+      // Capture decision clock & active account identity AFTER the final await
+      const errMs = Date.now();
+      const errIso = new Date(errMs).toISOString();
+      const currentAccountKey = this.bankedResets.getAccountIdentityKey();
+      if (currentAccountKey !== requestedAccountKey) {
+        if (this.isLatestReusable(errMs, currentAccountKey)) {
+          return this.latest!;
+        }
+        return this.poll(refresh);
+      }
+
+      const fallback: QuotaAdvisorSnapshot =
+        retainedInputs && retainedInputs.accountKey === currentAccountKey && freshBankedByPool
+          ? this.buildSnapshot(
+              this.loadCatalog(),
+              retainedInputs.reports,
+              freshBankedByPool,
+              retainedInputs.hasAaKey,
+              errMs,
+              msg,
+              false
+            ).snapshot
+          : {
+              generatedAt: errIso,
+              lastPolledAt: errIso,
+              pollIntervalMs: POLL_INTERVAL_MS,
+              catalogUpdatedAt: "-",
+              hasAaKey: false,
+              error: msg,
+              pools: [],
+              recommendations: { quick: [], standard: [], hard: [], frontier: [] },
+            };
       if (seq >= this.pollSeq) {
         this.latest = fallback;
+        this.latestAccountKey = currentAccountKey;
         for (const listener of this.listeners) {
           listener(fallback);
         }
