@@ -97,6 +97,30 @@ export const deleteBankedResetRpc = defineRpc({
   output: z.custom<QuotaAdvisorSnapshot>(),
 });
 
+export type SkillVariant = "none" | "standard" | "pro";
+export type SkillInstallState = "missing" | "current" | "outdated" | "foreign";
+export interface SkillStatusResult {
+  active: SkillVariant;
+  state: SkillInstallState;
+  pluginDirectory: string | null;
+  legacyQuotaAdvisorFound: boolean;
+  error?: string;
+}
+
+export const getSkillStatusRpc = defineRpc({
+  name: "quota-advisor.skill-status",
+  input: z.object({}),
+  output: z.custom<SkillStatusResult>(),
+});
+
+export const setSkillVariantRpc = defineRpc({
+  name: "quota-advisor.set-skill-variant",
+  input: z.object({
+    variant: z.enum(["none", "standard", "pro"]),
+  }),
+  output: z.custom<SkillStatusResult>(),
+});
+
 export const snapshotSubscription = defineSubscription({
   name: "quota-advisor.stream",
   input: z.object({}),

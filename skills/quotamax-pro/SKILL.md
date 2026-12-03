@@ -29,6 +29,7 @@ Before calling `create_agent`, classify the delegated task (`quick`, `standard`,
 - Use the top candidate's `paseoTarget` as `provider` (e.g. `codex/gpt-6.2-astra`) and `recommendedThinking` as `settings.thinkingOptionId` (omit if `null`).
 - If delegating to a different provider than your own, call `inspect_provider` first to pick a valid `modeId`.
 - Never pick a `THROTTLED_5H` or `EXHAUSTED` pool.
+- If a model fails at launch due to plan/credit restrictions (e.g. a premium model not included in the subscription), treat it as model-level — skip that model and pick the next ranked candidate.
 
 ### 2. Fan out parallel work across pools
 When spawning multiple independent subagents (reviews, parallel modules, test fixes), call `quotamax_all_quotas` or `quotamax_recommend(limit=8)` and spread workers across distinct `HAMMER` / `PUSH` pools rather than stacking all workers onto a single 5-hour window.

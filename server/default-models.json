@@ -138,7 +138,8 @@
       "thinking": { "conserve": "medium", "balanced": "medium", "push": "high", "hammer": "xhigh" },
       "aaMatch": ["fable-5-2", "fable 5.2"],
       "notes": "Peak Anthropic reasoning & architecture model; heavy quota burn — reserve for frontier problems or Hammer mode.",
-      "modelWindowId": "weekly_model_fable"
+      "modelWindowId": "weekly_model_fable",
+      "requiresModelWindow": true
     },
     {
       "id": "claude-opus-5-5",

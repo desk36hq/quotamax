@@ -18,6 +18,7 @@ export interface UsageReportEntry {
     status?: string;
     planLabel?: string;
     windows?: UsageWindowRaw[];
+    details?: Array<{ id?: string; label?: string; value?: string }>;
     /** Why the source is not available, when it says (Orca reports e.g. "Codex not signed in"). */
     message?: string;
   };

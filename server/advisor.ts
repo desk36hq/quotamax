@@ -73,6 +73,13 @@ export interface CatalogModel {
    * weekly Fable limit, `weekly_model_fable`). Same id/prefix rules as pool windows.
    */
   modelWindowId?: string;
+  /**
+   * When true, this model is only included in recommendations if its dedicated
+   * `modelWindowId` is reported by the host, extra usage is enabled, or the plan
+   * tier explicitly includes it (e.g. Max/Team/Enterprise). Prevents recommending
+   * premium-credit models like Claude Fable 5.2 on base Pro plans without credits.
+   */
+  requiresModelWindow?: boolean;
   aaMetrics?: {
     name: string;
     slug: string | null;
@@ -144,6 +151,7 @@ function validModel(v: unknown): v is CatalogModel {
   }
   if (v.aaMatch !== undefined && !isStrArray(v.aaMatch)) return false;
   if (v.modelWindowId !== undefined && !isStr(v.modelWindowId)) return false;
+  if (v.requiresModelWindow !== undefined && typeof v.requiresModelWindow !== "boolean") return false;
   if (v.aaMetrics !== undefined) {
     const m = v.aaMetrics;
     if (!isObj(m) || !isStr(m.name) || !isStr(m.syncedAt)) return false;
@@ -170,8 +178,13 @@ export function parseCatalog(raw: unknown): ModelCatalog | null {
  * is. The bundled catalog owns them, so a catalog synced before a field existed (or
  * changed) still gets it; an Artificial Analysis sync never writes them.
  */
-function structuralFields(m: CatalogModel): Pick<CatalogModel, "modelWindowId"> {
-  return m.modelWindowId !== undefined ? { modelWindowId: m.modelWindowId } : {};
+function structuralFields(
+  m: CatalogModel
+): Pick<CatalogModel, "modelWindowId" | "requiresModelWindow"> {
+  return {
+    ...(m.modelWindowId !== undefined ? { modelWindowId: m.modelWindowId } : {}),
+    ...(m.requiresModelWindow !== undefined ? { requiresModelWindow: m.requiresModelWindow } : {}),
+  };
 }
 
 /**
@@ -953,6 +966,7 @@ export class QuotaAdvisorService {
     };
 
     const rawWindowsByPool = new Map<string, UsageWindowRaw[]>();
+    const extraUsageEnabledByPool = new Map<string, boolean>();
     const fableBoostByPool = new Map<string, number>();
     const pools: PoolStatus[] = Object.entries(catalog.pools).map(([poolKey, cfg]) => {
       const peak = peakAware ? evaluatePeakSchedule(cfg.peakSchedule, nowMs, cacheStickThresholdK) : null;
@@ -1004,6 +1018,14 @@ export class QuotaAdvisorService {
 
       const windows = entry.report.windows || [];
       rawWindowsByPool.set(poolKey, windows);
+      const extraDetail = entry.report.details?.find((d) => d.id === "extra_usage");
+      if (extraDetail?.value) {
+        const v = extraDetail.value.trim().toLowerCase();
+        extraUsageEnabledByPool.set(
+          poolKey,
+          v.length > 0 && !/^(disabled|off|none|false|no|0)$/.test(v)
+        );
+      }
       const weekly = parseWindow(
         pickWindow(windows, [cfg.weeklyWindowId, ...(cfg.weeklyWindowIds ?? [])]),
         nowMs,
@@ -1161,7 +1183,20 @@ export class QuotaAdvisorService {
     });
 
     const poolMap = new Map(pools.map((p) => [p.pool, p]));
-    const eligibleModels = catalog.models.filter((m) => poolMap.get(m.pool)?.tracked);
+    const eligibleModels = catalog.models.filter((m) => {
+      const pool = poolMap.get(m.pool);
+      if (!pool?.tracked) return false;
+      if (m.requiresModelWindow && m.modelWindowId) {
+        const hasOwnWindow = Boolean(
+          pickWindow(rawWindowsByPool.get(m.pool) ?? [], [m.modelWindowId])
+        );
+        const hasExtraUsage = extraUsageEnabledByPool.get(m.pool) === true;
+        const hasPremiumPlan =
+          typeof pool.planLabel === "string" && /\b(max|team|enterprise)\b/i.test(pool.planLabel);
+        if (!hasOwnWindow && !hasExtraUsage && !hasPremiumPlan) return false;
+      }
+      return true;
+    });
 
     // Models with a limit of their own inside the pool (e.g. Claude's weekly Fable limit).
     const modelLimits = new Map<CatalogModel, ModelLimit>();

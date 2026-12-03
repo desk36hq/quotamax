@@ -12,9 +12,13 @@ import {
   type PanelDensity,
   type QuotaAdvisorSnapshot,
   type SectionDisplayMode,
+  type SkillStatusResult,
+  type SkillVariant,
   type SyncAaResult,
   type TaskTier,
+  getSkillStatusRpc,
   getSnapshotRpc,
+  setSkillVariantRpc,
   syncAaRpc,
 } from "../shared/contract";
 import { advisorSettings } from "../shared/settings";
@@ -46,6 +50,8 @@ export function QuotaAdvisorSettings({ theme }: PluginSurfaceProps) {
   const settings = useSettings(advisorSettings);
   const runSyncAa = useRpc(syncAaRpc);
   const fetchSnapshot = useRpc(getSnapshotRpc);
+  const fetchSkillStatus = useRpc(getSkillStatusRpc);
+  const applySkillVariant = useRpc(setSkillVariantRpc);
 
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [revealKey, setRevealKey] = useState(false);
@@ -53,6 +59,9 @@ export function QuotaAdvisorSettings({ theme }: PluginSurfaceProps) {
   const [syncing, setSyncing] = useState(false);
   const [syncResult, setSyncResult] = useState<SyncAaResult | null>(null);
   const [knownPools, setKnownPools] = useState<Array<{ pool: string; label: string }>>([]);
+  const [skillStatus, setSkillStatus] = useState<SkillStatusResult | null>(null);
+  const [skillBusy, setSkillBusy] = useState(false);
+  const [skillError, setSkillError] = useState<string | null>(null);
   const syncingRef = useRef(false);
   const lastSavedKeyRef = useRef<string | null>(null);
 
@@ -64,10 +73,16 @@ export function QuotaAdvisorSettings({ theme }: PluginSurfaceProps) {
         setKnownPools(snap.pools.map((p) => ({ pool: p.pool, label: p.label })));
       })
       .catch(() => {});
+    void fetchSkillStatus({})
+      .then((res: SkillStatusResult) => {
+        if (!active) return;
+        setSkillStatus(res);
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };
-  }, [fetchSnapshot]);
+  }, [fetchSnapshot, fetchSkillStatus]);
 
   const savedAaKey = settings.status === "ready" ? settings.values.aaApiKey : null;
   useEffect(() => {
@@ -107,6 +122,21 @@ export function QuotaAdvisorSettings({ theme }: PluginSurfaceProps) {
 
   const values = settings.values;
   const dirty = apiKeyDraft.trim() !== values.aaApiKey;
+
+  const handleSetSkill = async (variant: SkillVariant) => {
+    if (skillBusy) return;
+    setSkillBusy(true);
+    setSkillError(null);
+    try {
+      const next = await applySkillVariant({ variant });
+      setSkillStatus(next);
+      if (next.error) setSkillError(next.error);
+    } catch (err) {
+      setSkillError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSkillBusy(false);
+    }
+  };
 
   const patchSettings = (patch: Partial<typeof values>) => {
     void settings.save({ ...values, ...patch }, settings.revision).catch(() => {});
@@ -227,6 +257,164 @@ export function QuotaAdvisorSettings({ theme }: PluginSurfaceProps) {
 
   return (
     <View style={{ gap: 18 }}>
+      {/* ── Agent Skill Installer (Paseo MCP) ─────────────────────────────────── */}
+      <SettingsSection title="Agent Skill (Paseo MCP)">
+        <SettingsCard>
+          <View style={{ padding: 14, gap: 10 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                Agent Skill (Optional)
+              </Text>
+              {skillStatus ? (
+                <View
+                  style={{
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: 999,
+                    backgroundColor:
+                      skillStatus.state === "outdated"
+                        ? `${colors.statusWarning}22`
+                        : skillStatus.active !== "none"
+                          ? `${colors.statusSuccess}22`
+                          : colors.surface2,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: "600",
+                      color:
+                        skillStatus.state === "outdated"
+                          ? colors.statusWarning
+                          : skillStatus.active !== "none"
+                            ? colors.statusSuccess
+                            : colors.foregroundMuted,
+                    }}
+                  >
+                    {skillStatus.state === "outdated"
+                      ? `${skillStatus.active === "pro" ? "Pro" : "Lightweight"} (outdated)`
+                      : skillStatus.active === "pro"
+                        ? "Pro active"
+                        : skillStatus.active === "standard"
+                          ? "Lightweight active"
+                          : skillStatus.state === "foreign"
+                            ? "Custom folder present"
+                            : "Not installed"}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+
+            <Text style={muted}>
+              Symlinks into ~/.agents, ~/.claude, and ~/.codex so plugin updates reach your agents automatically. QuotaMax&apos;s 3 MCP tools work even without a skill; install one to teach terminology or proactive subagent routing.
+            </Text>
+
+            <View style={{ gap: 4 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                <Text style={{ color: colors.foreground, fontWeight: "600" }}>Lightweight (quotamax):</Text> Explains HAMMER/PUSH/CONSERVE, PEAK 2x, and banked resets without dictating when to call tools.
+              </Text>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                <Text style={{ color: colors.foreground, fontWeight: "600" }}>Pro (quotamax-pro):</Text> Proactively routes subagents by tier, spreads parallel work across pools, and checks peak cache breakeven.
+              </Text>
+            </View>
+
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, paddingTop: 2 }}>
+              <Pressable
+                onPress={() => void handleSetSkill("standard")}
+                disabled={skillBusy || (skillStatus?.active === "standard" && skillStatus?.state === "current")}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  paddingHorizontal: 12,
+                  paddingVertical: 7,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: skillStatus?.active === "standard" ? colors.accent : colors.border,
+                  backgroundColor: skillStatus?.active === "standard" ? colors.accent : colors.surface2,
+                  opacity: skillBusy ? 0.65 : 1,
+                }}
+              >
+                {skillBusy ? <ActivityIndicator size="small" color={colors.foreground} /> : null}
+                <Text
+                  style={{
+                    color: skillStatus?.active === "standard" ? colors.accentForeground : colors.foreground,
+                    fontSize: 12.5,
+                    fontWeight: "600",
+                  }}
+                >
+                  {skillStatus?.active === "standard" && skillStatus?.state === "outdated"
+                    ? "Relink Lightweight"
+                    : skillStatus?.active === "standard"
+                      ? "Lightweight Installed"
+                      : "Install Lightweight"}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => void handleSetSkill("pro")}
+                disabled={skillBusy || (skillStatus?.active === "pro" && skillStatus?.state === "current")}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  paddingHorizontal: 12,
+                  paddingVertical: 7,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: skillStatus?.active === "pro" ? colors.accent : colors.border,
+                  backgroundColor: skillStatus?.active === "pro" ? colors.accent : colors.surface2,
+                  opacity: skillBusy ? 0.65 : 1,
+                }}
+              >
+                <Text
+                  style={{
+                    color: skillStatus?.active === "pro" ? colors.accentForeground : colors.foreground,
+                    fontSize: 12.5,
+                    fontWeight: "600",
+                  }}
+                >
+                  {skillStatus?.active === "pro" && skillStatus?.state === "outdated"
+                    ? "Relink Pro"
+                    : skillStatus?.active === "pro"
+                      ? "Pro Installed"
+                      : "Install Pro"}
+                </Text>
+              </Pressable>
+
+              {skillStatus && skillStatus.active !== "none" ? (
+                <Pressable
+                  onPress={() => void handleSetSkill("none")}
+                  disabled={skillBusy}
+                  style={{
+                    paddingHorizontal: 12,
+                    paddingVertical: 7,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: colors.surface1,
+                    opacity: skillBusy ? 0.65 : 1,
+                  }}
+                >
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 12.5, fontWeight: "600" }}>
+                    Uninstall
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+
+            {skillError ? (
+              <Text style={{ color: colors.statusDanger, fontSize: 12 }}>{skillError}</Text>
+            ) : null}
+            {skillStatus?.legacyQuotaAdvisorFound ? (
+              <Text style={{ color: colors.statusWarning, fontSize: 11.5, lineHeight: 16 }}>
+                Note: Legacy ~/.agents/skills/quota-advisor folder detected — you can delete it once you install one of the MCP skills above.
+              </Text>
+            ) : null}
+          </View>
+        </SettingsCard>
+      </SettingsSection>
+
       {/* Section 0: Contrast & Accessibility */}
       <SettingsSection title="Contrast &amp; Accessibility">
         <SettingsCard>
