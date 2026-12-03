@@ -16,12 +16,15 @@ import {
 } from "./server/antigravityUsage";
 import { CostEstimatorService } from "./server/costEstimator";
 import { createQuotaMaxAgentTools } from "./server/paseoAgentTools";
+import { getSkillStatus, setSkillVariant } from "./server/paseoSkillInstaller";
 import {
   addBankedResetRpc,
   consumeBankedResetRpc,
   deleteBankedResetRpc,
   getCostsRpc,
+  getSkillStatusRpc,
   getSnapshotRpc,
+  setSkillVariantRpc,
   snapshotSubscription,
   syncAaRpc,
 } from "./shared/contract";
@@ -110,6 +113,14 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(deleteBankedResetRpc, async (input) => {
     return service.deleteBankedReset(input.id);
+  });
+
+  server.handle(getSkillStatusRpc, async () => {
+    return getSkillStatus();
+  });
+
+  server.handle(setSkillVariantRpc, async (input) => {
+    return setSkillVariant(input.variant);
   });
 
   server.handle(snapshotSubscription, (_input, ctx) => {
