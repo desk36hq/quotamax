@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 310" width="880" height="310" role="img" aria-label="QuotaMax Accessibility Palettes and 8-Bit CRT Pixel Art Mode">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, "Cascadia Code", Menlo, Consolas, monospace; }
+    </style>
+    <pattern id="crt-scan" width="4" height="3" patternUnits="userSpaceOnUse">
+      <rect width="4" height="1" fill="#000000" fill-opacity="0.38"/>
+    </pattern>
+  </defs>
+
+  <rect width="880" height="310" rx="16" fill="#0b0d12"/>
+
+  <!-- LEFT: Accessibility & Contrast Palettes + Settings -->
+  <rect x="16" y="16" width="380" height="278" rx="12" fill="#12151e" stroke="#232938" stroke-width="1"/>
+  <text x="34" y="44" class="sans" font-size="14" font-weight="700" fill="#ececf0">Contrast &amp; Color-Blind Modes</text>
+  <text x="34" y="61" class="sans" font-size="11" fill="#8b95ab">Follows Paseo &amp; Orca Light/Dark surfaces automatically</text>
+
+  <!-- Palette Chips -->
+  <!-- Standard -->
+  <rect x="32" y="76" width="166" height="34" rx="8" fill="#0d1017" stroke="#3b82f6" stroke-width="1.2"/>
+  <circle cx="46" cy="93" r="4.5" fill="#3b82f6"/>
+  <circle cx="58" cy="93" r="4.5" fill="#34d399"/>
+  <circle cx="70" cy="93" r="4.5" fill="#f59e0b"/>
+  <circle cx="82" cy="93" r="4.5" fill="#f87171"/>
+  <text x="95" y="97" class="sans" font-size="11.5" font-weight="700" fill="#60a5fa">Standard</text>
+
+  <!-- High Contrast -->
+  <rect x="208" y="76" width="172" height="34" rx="8" fill="#0d1017" stroke="#52525b" stroke-width="1"/>
+  <circle cx="222" cy="93" r="4.5" fill="#60a5fa"/>
+  <circle cx="234" cy="93" r="4.5" fill="#4ade80"/>
+  <circle cx="246" cy="93" r="4.5" fill="#facc15"/>
+  <circle cx="258" cy="93" r="4.5" fill="#ff4d4f"/>
+  <text x="271" y="97" class="sans" font-size="11.5" font-weight="600" fill="#ffffff">High Contrast</text>
+
+  <!-- Low Contrast -->
+  <rect x="32" y="118" width="166" height="34" rx="8" fill="#0d1017" stroke="#27272a" stroke-width="1"/>
+  <circle cx="46" cy="135" r="4.5" fill="#7da2ce"/>
+  <circle cx="58" cy="135" r="4.5" fill="#74b39b"/>
+  <circle cx="70" cy="135" r="4.5" fill="#c9a66b"/>
+  <circle cx="82" cy="135" r="4.5" fill="#c97b7b"/>
+  <text x="95" y="139" class="sans" font-size="11.5" font-weight="600" fill="#d4d4d8">Low Contrast</text>
+
+  <!-- Tritanopia -->
+  <rect x="208" y="118" width="172" height="34" rx="8" fill="#0d1017" stroke="#232938" stroke-width="1"/>
+  <circle cx="222" cy="135" r="4.5" fill="#2dd4bf"/>
+  <circle cx="234" cy="135" r="4.5" fill="#14b8a6"/>
+  <circle cx="246" cy="135" r="4.5" fill="#f472b6"/>
+  <circle cx="258" cy="135" r="4.5" fill="#f43f5e"/>
+  <text x="271" y="139" class="sans" font-size="11.5" font-weight="600" fill="#ececf0">Tritanopia</text>
+
+  <!-- Deuteranopia / Protanopia -->
+  <rect x="32" y="160" width="348" height="34" rx="8" fill="#0d1017" stroke="#232938" stroke-width="1"/>
+  <circle cx="46" cy="177" r="4.5" fill="#56b4e9"/>
+  <circle cx="58" cy="177" r="4.5" fill="#009e73"/>
+  <circle cx="70" cy="177" r="4.5" fill="#e69f00"/>
+  <circle cx="82" cy="177" r="4.5" fill="#cc79a7"/>
+  <text x="95" y="181" class="sans" font-size="11.5" font-weight="600" fill="#ececf0">Deuteranopia / Protanopia</text>
+  <text x="368" y="181" text-anchor="end" class="sans" font-size="10" fill="#8b95ab">Okabe-Ito safe</text>
+
+  <!-- Collapsible & Settings Summary -->
+  <rect x="32" y="206" width="348" height="74" rx="9" fill="#161b27" stroke="#283145" stroke-width="1"/>
+  <text x="44" y="225" class="sans" font-size="11.5" font-weight="700" fill="#ececf0">Decluttered Collapsible Layout</text>
+  <text x="44" y="242" class="sans" font-size="10.5" fill="#9ca6bc">• Models &amp; API Cost collapse to 1-line previews by default</text>
+  <text x="44" y="257" class="sans" font-size="10.5" fill="#9ca6bc">• Configure startup state (Expanded / Collapsed / Hidden)</text>
+  <text x="44" y="272" class="sans" font-size="10.5" fill="#9ca6bc">• Compact pool cards, visible pool chips &amp; cache threshold</text>
+
+  <!-- RIGHT: 8-Bit Pixel Art + CRT Scanline Mode -->
+  <rect x="412" y="16" width="452" height="278" rx="0" fill="#0d0f15" stroke="#5f574f" stroke-width="2"/>
+  <text x="428" y="42" class="mono" font-size="13" font-weight="700" letter-spacing="1.5" fill="#fff1e8">QUOTAMAX · 8-BIT PIXEL MODE</text>
+  <text x="428" y="58" class="mono" font-size="10" fill="#9ca6bc">INDEPENDENT TOGGLE · EMBEDDED PIXEL FONTS · CRT SCANLINE BARS</text>
+
+  <!-- Top Model Card (8-bit) -->
+  <rect x="428" y="72" width="420" height="44" rx="0" fill="#1a1f2e" stroke="#60a5fa" stroke-width="2"/>
+  <text x="440" y="90" class="mono" font-size="11.5" font-weight="700" fill="#fff1e8">1. GPT-6.2-ASTRA</text>
+  <rect x="572" y="79" width="44" height="15" rx="0" fill="#111520" stroke="#475569" stroke-width="1"/>
+  <text x="594" y="90" text-anchor="middle" class="mono" font-size="9" fill="#9ca6bc">XHIGH</text>
+  <text x="440" y="106" class="mono" font-size="9.5" fill="#8b95ab">codex · IQ 98 · Eff 54 ·</text>
+  <text x="582" y="106" class="mono" font-size="9.5" font-weight="700" fill="#f59e0b">HAMMER · 0.7X</text>
+  <text x="772" y="98" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#60a5fa">127.2</text>
+  <rect x="782" y="81" width="54" height="24" rx="0" fill="#60a5fa" stroke="#93c5fd" stroke-width="2"/>
+  <text x="809" y="97" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#0b0d12">APPLY</text>
+
+  <!-- Pool Card (8-bit + CRT HP Bars) -->
+  <rect x="428" y="128" width="420" height="150" rx="0" fill="#12151e" stroke="#5f574f" stroke-width="2"/>
+  <text x="440" y="149" class="mono" font-size="11.5" font-weight="700" fill="#fff1e8">GLM CODING PLAN</text>
+  <rect x="572" y="136" width="136" height="18" rx="0" fill="#112b24" stroke="#34d399" stroke-width="2"/>
+  <text x="640" y="148" text-anchor="middle" class="mono" font-size="9" font-weight="700" fill="#34d399">OFF-PEAK · 2X STRETCH</text>
+  <rect x="738" y="136" width="98" height="18" rx="0" fill="#2b2111" stroke="#f59e0b" stroke-width="2"/>
+  <text x="787" y="148" text-anchor="middle" class="mono" font-size="9" font-weight="700" fill="#f59e0b">HAMMER · 3.1X</text>
+
+  <!-- Weekly 10-block CRT HP bar -->
+  <text x="440" y="178" class="mono" font-size="9.5" fill="#c2c3c7">WEEKLY</text>
+  <rect x="496" y="167" width="214" height="14" rx="0" fill="#07090d" stroke="#5f574f" stroke-width="2"/>
+  <!-- 3 filled amber blocks + 7 empty -->
+  <rect x="500" y="170" width="18" height="8" fill="#f59e0b"/>
+  <rect x="521" y="170" width="18" height="8" fill="#f59e0b"/>
+  <rect x="542" y="170" width="18" height="8" fill="#f59e0b"/>
+  <rect x="563" y="170" width="18" height="8" fill="#232938"/>
+  <rect x="584" y="170" width="18" height="8" fill="#232938"/>
+  <rect x="605" y="170" width="18" height="8" fill="#232938"/>
+  <rect x="626" y="170" width="18" height="8" fill="#232938"/>
+  <rect x="647" y="170" width="18" height="8" fill="#232938"/>
+  <rect x="668" y="170" width="18" height="8" fill="#232938"/>
+  <rect x="689" y="170" width="18" height="8" fill="#232938"/>
+  <rect x="498" y="169" width="210" height="10" fill="url(#crt-scan)"/>
+  <text x="836" y="178" text-anchor="end" class="mono" font-size="9.5" fill="#c2c3c7">27% USED · 1D 16H</text>
+
+  <!-- 5-Hour 10-block CRT HP bar -->
+  <text x="440" y="204" class="mono" font-size="9.5" fill="#c2c3c7">5-HOUR</text>
+  <rect x="496" y="193" width="214" height="14" rx="0" fill="#07090d" stroke="#5f574f" stroke-width="2"/>
+  <rect x="500" y="196" width="18" height="8" fill="#60a5fa"/>
+  <rect x="521" y="196" width="18" height="8" fill="#232938"/>
+  <rect x="542" y="196" width="18" height="8" fill="#232938"/>
+  <rect x="563" y="196" width="18" height="8" fill="#232938"/>
+  <rect x="584" y="196" width="18" height="8" fill="#232938"/>
+  <rect x="605" y="196" width="18" height="8" fill="#232938"/>
+  <rect x="626" y="196" width="18" height="8" fill="#232938"/>
+  <rect x="647" y="196" width="18" height="8" fill="#232938"/>
+  <rect x="668" y="196" width="18" height="8" fill="#232938"/>
+  <rect x="689" y="196" width="18" height="8" fill="#232938"/>
+  <rect x="498" y="195" width="210" height="10" fill="url(#crt-scan)"/>
+  <text x="836" y="204" text-anchor="end" class="mono" font-size="9.5" fill="#c2c3c7">6% USED · 3.0H</text>
+
+  <!-- 8-bit KPI strip -->
+  <rect x="440" y="220" width="128" height="44" rx="0" fill="#0d1017" stroke="#5f574f" stroke-width="2"/>
+  <text x="450" y="235" class="mono" font-size="9" fill="#9ca6bc">EST. VALUE</text>
+  <text x="450" y="254" class="mono" font-size="13" font-weight="700" fill="#fff1e8">$165.40</text>
+
+  <rect x="576" y="220" width="128" height="44" rx="0" fill="#0d1017" stroke="#5f574f" stroke-width="2"/>
+  <text x="586" y="235" class="mono" font-size="9" fill="#9ca6bc">CACHE SAVED</text>
+  <text x="586" y="254" class="mono" font-size="13" font-weight="700" fill="#34d399">$412.80</text>
+
+  <rect x="712" y="220" width="124" height="44" rx="0" fill="#0d1017" stroke="#5f574f" stroke-width="2"/>
+  <text x="722" y="235" class="mono" font-size="9" fill="#9ca6bc">TOKENS</text>
+  <text x="722" y="254" class="mono" font-size="13" font-weight="700" fill="#fff1e8">84.2M</text>
+</svg>

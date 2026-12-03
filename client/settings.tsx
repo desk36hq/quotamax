@@ -18,6 +18,7 @@ import {
   syncAaRpc,
 } from "../shared/contract";
 import { advisorSettings } from "../shared/settings";
+import { QUOTA_THEME_PRESETS } from "../shared/themes";
 
 const SECTION_MODES: Array<{ id: SectionDisplayMode; label: string }> = [
   { id: "expanded", label: "Expanded" },
@@ -226,6 +227,79 @@ export function QuotaAdvisorSettings({ theme }: PluginSurfaceProps) {
 
   return (
     <View style={{ gap: 18 }}>
+      {/* Section 0: Contrast & Accessibility */}
+      <SettingsSection title="Contrast &amp; Accessibility">
+        <SettingsCard>
+          <View style={{ padding: 12, gap: 10 }}>
+            <Text style={muted}>
+              Always follows Paseo&apos;s Light/Dark surfaces, with optional contrast and color-blind-safe status palettes.
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              {QUOTA_THEME_PRESETS.map((preset) => {
+                const active = values.colorTheme === preset.id;
+                return (
+                  <Pressable
+                    key={preset.id}
+                    disabled={settings.saving}
+                    onPress={() => patchSettings({ colorTheme: preset.id })}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 8,
+                      paddingHorizontal: 10,
+                      paddingVertical: 7,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: active ? colors.accent : colors.border,
+                      backgroundColor: active ? "rgba(59, 130, 246, 0.14)" : colors.surface0,
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                      {preset.swatches.map((hex, i) => (
+                        <View
+                          key={`${preset.id}-${i}`}
+                          style={{
+                            width: 9,
+                            height: 9,
+                            borderRadius: 4.5,
+                            backgroundColor: hex,
+                          }}
+                        />
+                      ))}
+                    </View>
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        fontWeight: active ? "700" : "500",
+                        color: active ? colors.accent : colors.foreground,
+                      }}
+                    >
+                      {preset.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+
+          <View style={rowStyle}>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                8-Bit Pixel Art Style
+              </Text>
+              <Text style={muted}>
+                Pixel font (Silkscreen &amp; Press Start 2P), sharp 0px corners, chunky borders, and 10-block HP bars — works with any contrast or color-blind palette above.
+              </Text>
+            </View>
+            <Switch
+              value={values.pixelStyle}
+              disabled={settings.saving}
+              onValueChange={(pixelStyle) => patchSettings({ pixelStyle })}
+            />
+          </View>
+        </SettingsCard>
+      </SettingsSection>
+
       {/* Section 1: Panel Layout & Sections */}
       <SettingsSection title="Panel Layout & Sections">
         <SettingsCard>

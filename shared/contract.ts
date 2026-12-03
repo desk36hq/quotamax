@@ -18,6 +18,7 @@ export type {
   BankedResetSource,
   BurnMode,
   BurnRateEstimate,
+  ColorThemeId,
   CostCategorySplit,
   CostEstimateSummary,
   CostRatesSource,
