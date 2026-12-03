@@ -263,7 +263,7 @@ export function QuotaAdvisorSettings({ theme }: PluginSurfaceProps) {
           <View style={{ padding: 14, gap: 10 }}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
-                Optional Agent Skill
+                Agent Skill (Optional)
               </Text>
               {skillStatus ? (
                 <View
