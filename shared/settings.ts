@@ -1,6 +1,12 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
-import { COST_WINDOWS, PANEL_DENSITIES, SECTION_DISPLAY_MODES, TASK_TIERS } from "./types";
+import {
+  COLOR_THEMES,
+  COST_WINDOWS,
+  PANEL_DENSITIES,
+  SECTION_DISPLAY_MODES,
+  TASK_TIERS,
+} from "./types";
 
 export const advisorSettings = defineSettings({
   id: "advisor",
@@ -19,5 +25,7 @@ export const advisorSettings = defineSettings({
     peakAware: z.boolean().default(true),
     cacheStickThresholdK: z.number().int().min(10).max(300).default(50),
     hiddenPools: z.array(z.string()).default([]),
+    colorTheme: z.enum(COLOR_THEMES).default("standard").catch("standard"),
+    pixelStyle: z.boolean().default(false),
   }),
 });

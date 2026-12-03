@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 340" width="880" height="340" role="img" aria-label="QuotaMax Banked Resets and Peak-Hour Awareness">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, "Cascadia Code", Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- Outer background -->
+  <rect width="880" height="340" rx="16" fill="#0b0d12"/>
+
+  <!-- LEFT PANEL: Banked Resets & Smart Guards -->
+  <rect x="16" y="16" width="416" height="308" rx="12" fill="#12151e" stroke="#232938" stroke-width="1"/>
+  <text x="34" y="44" class="sans" font-size="14" font-weight="700" fill="#ececf0">Banked Resets &amp; Natural-Refill Guards</text>
+  <text x="34" y="61" class="sans" font-size="11" fill="#8b95ab">Auto-detected for Codex &amp; Claude · 1-click + Reset for any pool</text>
+
+  <!-- Banked Resets Ready Box -->
+  <rect x="32" y="76" width="384" height="148" rx="10" fill="#131c2e" stroke="#28416b" stroke-width="1"/>
+  <circle cx="48" cy="94" r="5" fill="none" stroke="#60a5fa" stroke-width="1.5"/>
+  <text x="60" y="98" class="sans" font-size="11.5" font-weight="700" fill="#ececf0">Banked Resets Ready (3)</text>
+  <text x="398" y="98" text-anchor="end" class="sans" font-size="10.5" fill="#8b95ab">Use before expiry</text>
+
+  <!-- Row 1: Urgent -->
+  <rect x="44" y="108" width="360" height="34" rx="7" fill="#0d1017" stroke="#6b232a" stroke-width="1"/>
+  <text x="54" y="122" class="sans" font-size="11.5" font-weight="700" fill="#ececf0">Codex · 1 Full Reset</text>
+  <text x="54" y="136" class="mono" font-size="10" fill="#f87171">Expires 1 Dec, 21:21 (11.3h left)</text>
+  <rect x="358" y="116" width="36" height="18" rx="5" fill="#133329"/>
+  <text x="376" y="129" text-anchor="middle" class="sans" font-size="9.5" font-weight="700" fill="#34d399">LIVE</text>
+
+  <!-- Row 2: Medium -->
+  <rect x="44" y="147" width="360" height="32" rx="7" fill="#0d1017" stroke="#232938" stroke-width="1"/>
+  <text x="54" y="160" class="sans" font-size="11" font-weight="700" fill="#ececf0">Codex · 1 Full Reset</text>
+  <text x="54" y="173" class="mono" font-size="10" fill="#60a5fa">Expires 12 Dec, 21:11 (11d 11h left)</text>
+  <rect x="358" y="154" width="36" height="18" rx="5" fill="#133329"/>
+  <text x="376" y="167" text-anchor="middle" class="sans" font-size="9.5" font-weight="700" fill="#34d399">LIVE</text>
+
+  <!-- Row 3: Manual -->
+  <rect x="44" y="184" width="360" height="32" rx="7" fill="#0d1017" stroke="#232938" stroke-width="1"/>
+  <text x="54" y="197" class="sans" font-size="11" font-weight="700" fill="#ececf0">Claude · 1 Fable Reset</text>
+  <text x="54" y="210" class="mono" font-size="10" fill="#f59e0b">Expires 2 Dec, 18:00 (28.0h left)</text>
+  <rect x="336" y="191" width="58" height="18" rx="5" fill="#1b2030" stroke="#31394d" stroke-width="1"/>
+  <text x="365" y="204" text-anchor="middle" class="sans" font-size="9.5" font-weight="600" fill="#ececf0">Mark used</text>
+
+  <!-- Strategic Advice Banner -->
+  <rect x="32" y="234" width="384" height="38" rx="8" fill="#2b1419" stroke="#7f232d" stroke-width="1"/>
+  <text x="44" y="250" class="sans" font-size="11.5" font-weight="700" fill="#f87171">Burn 62% before full reset expires (11.3h)</text>
+  <text x="44" y="264" class="sans" font-size="10" fill="#b8bfd0">Use remaining quota first, then pop your banked full reset for a fresh 100%</text>
+
+  <!-- Natural Reset Guard Callout -->
+  <rect x="32" y="280" width="384" height="32" rx="8" fill="#261f12" stroke="#6e4b16" stroke-width="1"/>
+  <text x="44" y="294" class="sans" font-size="10.5" font-weight="700" fill="#f59e0b">Natural-Refill Guard:</text>
+  <text x="160" y="294" class="sans" font-size="10.5" fill="#d8dde8">Never tells you to pop right before a free refill.</text>
+  <text x="44" y="306" class="mono" font-size="9.5" fill="#9ca6bc">85% used · 3m to reset · exp 9h → Hold reset, then HAMMER fresh cycle</text>
+
+  <!-- RIGHT PANEL: Peak / Off-Peak Awareness -->
+  <rect x="448" y="16" width="416" height="308" rx="12" fill="#12151e" stroke="#232938" stroke-width="1"/>
+  <text x="466" y="44" class="sans" font-size="14" font-weight="700" fill="#ececf0">Peak / Off-Peak Time-of-Day Awareness</text>
+  <text x="466" y="61" class="sans" font-size="11" fill="#8b95ab">Data-driven schedules + cache-aware stick vs. switch guidance</text>
+
+  <!-- Pool Card 1: Off-Peak -->
+  <rect x="464" y="76" width="384" height="72" rx="9" fill="#0d1017" stroke="#232938" stroke-width="1"/>
+  <text x="476" y="96" class="sans" font-size="12" font-weight="700" fill="#ececf0">GLM Coding Plan</text>
+  <text x="582" y="96" class="sans" font-size="10.5" fill="#8b95ab">Lite</text>
+  <rect x="610" y="83" width="118" height="18" rx="9" fill="#112b24" stroke="#226652" stroke-width="1"/>
+  <text x="669" y="95" text-anchor="middle" class="sans" font-size="9.5" font-weight="700" fill="#34d399">OFF-PEAK · 2x stretch</text>
+  <rect x="760" y="83" width="76" height="18" rx="9" fill="#2b2111" stroke="#6e4b16" stroke-width="1"/>
+  <text x="798" y="95" text-anchor="middle" class="sans" font-size="9.5" font-weight="700" fill="#f59e0b">HAMMER · 2.1x</text>
+
+  <text x="476" y="119" class="sans" font-size="10.5" fill="#8b95ab">Weekly</text>
+  <rect x="524" y="112" width="196" height="6" rx="3" fill="#1d2230"/>
+  <rect x="524" y="112" width="51" height="6" rx="3" fill="#f59e0b"/>
+  <text x="836" y="119" text-anchor="end" class="mono" font-size="10" fill="#8b95ab">26% used · 2d 10h</text>
+  <text x="476" y="138" class="sans" font-size="10" fill="#6b758c">Best rate active — Mon–Fri 06:00–10:00 UTC is 2x peak (weekends all off-peak)</text>
+
+  <!-- Pool Card 2: In Peak -->
+  <rect x="464" y="158" width="384" height="74" rx="9" fill="#0d1017" stroke="#6e4b16" stroke-width="1"/>
+  <text x="476" y="178" class="sans" font-size="12" font-weight="700" fill="#ececf0">GLM Coding Plan</text>
+  <rect x="586" y="165" width="106" height="18" rx="9" fill="#2b2111" stroke="#7c5417" stroke-width="1"/>
+  <text x="639" y="177" text-anchor="middle" class="sans" font-size="9.5" font-weight="700" fill="#f59e0b">PEAK 2x · 1h 40m</text>
+  <rect x="758" y="165" width="78" height="18" rx="9" fill="#112b24" stroke="#226652" stroke-width="1"/>
+  <text x="797" y="177" text-anchor="middle" class="sans" font-size="9.5" font-weight="700" fill="#34d399">BALANCED · 1.0x</text>
+  <text x="476" y="199" class="sans" font-size="10" fill="#d8dde8">Start new tasks off-peak; stick on active sessions with &gt;50k cached context</text>
+  <text x="476" y="214" class="mono" font-size="9.5" fill="#8b95ab">Fresh tasks get peak penalty (skipped in HAMMER so expiring quota isn't wasted)</text>
+
+  <!-- Cache Breakeven Strip -->
+  <rect x="464" y="242" width="384" height="70" rx="9" fill="#161b27" stroke="#283145" stroke-width="1"/>
+  <text x="476" y="260" class="sans" font-size="11" font-weight="700" fill="#ececf0">Cache-Aware Stick vs. Switch Breakeven</text>
+
+  <rect x="476" y="270" width="114" height="32" rx="6" fill="#0d1017" stroke="#232938" stroke-width="1"/>
+  <text x="484" y="283" class="mono" font-size="9.5" font-weight="700" fill="#34d399">0–15k cached</text>
+  <text x="484" y="296" class="sans" font-size="9.5" fill="#8b95ab">Switch now (~2 turns)</text>
+
+  <rect x="599" y="270" width="116" height="32" rx="6" fill="#0d1017" stroke="#6e4b16" stroke-width="1"/>
+  <text x="607" y="283" class="mono" font-size="9.5" font-weight="700" fill="#f59e0b">50k cached</text>
+  <text x="607" y="296" class="sans" font-size="9.5" fill="#8b95ab">Stick &lt;6 turns to finish</text>
+
+  <rect x="724" y="270" width="114" height="32" rx="6" fill="#0d1017" stroke="#28416b" stroke-width="1"/>
+  <text x="732" y="283" class="mono" font-size="9.5" font-weight="700" fill="#60a5fa">150k+ cached</text>
+  <text x="732" y="296" class="sans" font-size="9.5" fill="#8b95ab">Stick! (~8+ turns)</text>
+</svg>

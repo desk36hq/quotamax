@@ -25,6 +25,15 @@ export type SectionDisplayMode = (typeof SECTION_DISPLAY_MODES)[number];
 export const PANEL_DENSITIES = ["detailed", "compact"] as const;
 export type PanelDensity = (typeof PANEL_DENSITIES)[number];
 
+export const COLOR_THEMES = [
+  "standard",
+  "high-contrast",
+  "low-contrast",
+  "cb-deuteranopia",
+  "cb-tritanopia",
+] as const;
+export type ColorThemeId = (typeof COLOR_THEMES)[number];
+
 /** The advisor's settings, whichever host stores them. */
 export interface AdvisorSettingsValues {
   aaApiKey: string;
@@ -39,6 +48,8 @@ export interface AdvisorSettingsValues {
   peakAware?: boolean;
   cacheStickThresholdK?: number;
   hiddenPools?: string[];
+  colorTheme?: ColorThemeId;
+  pixelStyle?: boolean;
 }
 
 export interface WindowStats {

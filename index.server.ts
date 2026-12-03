@@ -15,6 +15,7 @@ import {
   fetchAntigravityUsage,
 } from "./server/antigravityUsage";
 import { CostEstimatorService } from "./server/costEstimator";
+import { createQuotaMaxAgentTools } from "./server/paseoAgentTools";
 import {
   addBankedResetRpc,
   consumeBankedResetRpc,
@@ -73,6 +74,16 @@ export default function contribute(server: PluginServerContext) {
     ratesCachePath: path.join(dataDir, "litellm-rates-cache.json"),
   });
 
+  // Expose live QuotaMax tools natively to every interactive Paseo agent & subagent
+  const agentTools = createQuotaMaxAgentTools(service);
+  const stopAgentHook = server.addHook("agent.open.before", async ({ request }) => {
+    if (request.purpose !== "interactive") return;
+    return {
+      ...request,
+      tools: [...request.tools, ...agentTools],
+    };
+  });
+
   const stopSettingsSub = settingsHandle.subscribe(() => {
     void service.notifySettingsChanged();
   });
@@ -118,6 +129,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    stopAgentHook();
     void stopSettingsSub();
     service.stop();
   };

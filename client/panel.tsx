@@ -37,6 +37,12 @@ import {
   syncAaRpc,
 } from "../shared/contract";
 import { advisorSettings } from "../shared/settings";
+import { resolveThemeColors } from "../shared/themes";
+import {
+  PIXEL_BODY_FAMILY,
+  PIXEL_TITLE_FAMILY,
+  ensureEmbeddedPixelFonts,
+} from "./pixelFont";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 
@@ -81,6 +87,19 @@ const MODE_ORDER: Record<BurnMode, number> = {
 
 function monoFont(): string {
   return Platform.OS === "ios" ? "Menlo" : "monospace";
+}
+
+function pixelTitleFont(): string {
+  return Platform.OS === "web" ? PIXEL_TITLE_FAMILY : monoFont();
+}
+
+function pixelBodyFont(): string {
+  return Platform.OS === "web" ? PIXEL_BODY_FAMILY : monoFont();
+}
+
+function ensurePixelFontsLoaded(): void {
+  if (Platform.OS !== "web") return;
+  ensureEmbeddedPixelFonts();
 }
 
 function formatDuration(hours: number | null): string {
@@ -229,7 +248,6 @@ type PanelProps = Pick<PluginWorkspacePanelProps, "theme"> & {
 };
 
 export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
-  const colors = theme.colors;
   const uiSettings = useSettings(advisorSettings);
   const fetchSnapshot = useRpc(getSnapshotRpc);
   const fetchCosts = useRpc(getCostsRpc);
@@ -239,6 +257,18 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
   const focusedComposers = useComposers({ focused: true });
 
   const cfg = uiSettings.status === "ready" ? uiSettings.values : null;
+  const pixelMode = Boolean(cfg?.pixelStyle);
+  useEffect(() => {
+    if (pixelMode) ensurePixelFontsLoaded();
+  }, [pixelMode]);
+  const cardRadius = pixelMode ? 0 : 12;
+  const subRadius = pixelMode ? 0 : 9;
+  const pillRadius = pixelMode ? 0 : 999;
+  const cardBorderW = pixelMode ? 2 : 1;
+  const { colors, isLight: isLightTheme } = useMemo(
+    () => resolveThemeColors(theme.colors, cfg?.colorTheme),
+    [theme.colors, cfg?.colorTheme]
+  );
   const modelsSectionMode = cfg?.modelsSection ?? "collapsed";
   const bankedSectionMode = cfg?.bankedResetsSection ?? "expanded";
   const costsSectionMode = cfg?.costsSection ?? "collapsed";
@@ -591,8 +621,16 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
         <View style={{ flex: 1, gap: 2 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
             <Icon name="Gauge" size={16} color={colors.accent} />
-            <Text style={{ color: colors.foreground, fontSize: 15, fontWeight: "700" }}>
-              QuotaMax
+            <Text
+              style={{
+                color: colors.foreground,
+                fontSize: pixelMode ? 12 : 15,
+                fontWeight: "700",
+                fontFamily: pixelMode ? pixelTitleFont() : undefined,
+                letterSpacing: pixelMode ? 0.5 : 0,
+              }}
+            >
+              {pixelMode ? "QUOTAMAX" : "QuotaMax"}
             </Text>
           </View>
           <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
@@ -679,8 +717,8 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
           <View
             style={{
               backgroundColor: colors.surface1,
-              borderRadius: 12,
-              borderWidth: 1,
+              borderRadius: cardRadius,
+              borderWidth: cardBorderW,
               borderColor: colors.border,
               padding: 12,
               gap: 10,
@@ -706,7 +744,14 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                   size={14}
                   color={colors.foregroundMuted}
                 />
-                <Text style={{ color: colors.foreground, fontSize: 12.5, fontWeight: "700" }}>
+                <Text
+                  style={{
+                    color: colors.foreground,
+                    fontSize: 12.5,
+                    fontWeight: "700",
+                    fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                  }}
+                >
                   Recommended Models
                 </Text>
                 {!modelsOpen && topRec ? (
@@ -729,8 +774,8 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                   style={{
                     flexDirection: "row",
                     backgroundColor: colors.surface0,
-                    borderRadius: 8,
-                    borderWidth: 1,
+                    borderRadius: pixelMode ? 0 : 8,
+                    borderWidth: pixelMode ? 2 : 1,
                     borderColor: colors.border,
                     padding: 2,
                     gap: 2,
@@ -745,14 +790,15 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                         style={{
                           paddingHorizontal: 8,
                           paddingVertical: 4,
-                          borderRadius: 6,
+                          borderRadius: pixelMode ? 0 : 6,
                           backgroundColor: active ? colors.surface2 : "transparent",
                         }}
                       >
                         <Text
                           style={{
-                            fontSize: 11,
+                            fontSize: pixelMode ? 10 : 11,
                             fontWeight: active ? "700" : "500",
+                            fontFamily: pixelMode ? pixelBodyFont() : undefined,
                             color: active ? colors.foreground : colors.foregroundMuted,
                           }}
                         >
@@ -815,15 +861,22 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                           gap: 10,
                           paddingHorizontal: 10,
                           paddingVertical: 9,
-                          borderRadius: 9,
+                          borderRadius: subRadius,
                           backgroundColor: isTop ? colors.surface2 : colors.surface0,
-                          borderWidth: 1,
+                          borderWidth: cardBorderW,
                           borderColor: isTop ? colors.accent : colors.border,
                         }}
                       >
                         <View style={{ flex: 1, gap: 3 }}>
                           <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                            <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700" }}>
+                            <Text
+                              style={{
+                                color: colors.foreground,
+                                fontSize: pixelMode ? 12 : 13,
+                                fontWeight: "700",
+                                fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                              }}
+                            >
                               {idx + 1}. {rec.label}
                             </Text>
                             {rec.recommendedThinking ? (
@@ -831,13 +884,20 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                                 style={{
                                   paddingHorizontal: 6,
                                   paddingVertical: 1.5,
-                                  borderRadius: 5,
+                                  borderRadius: pixelMode ? 0 : 5,
                                   backgroundColor: colors.surface1,
                                   borderWidth: 1,
                                   borderColor: colors.border,
                                 }}
                               >
-                                <Text style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>
+                                <Text
+                                  style={{
+                                    color: colors.foregroundMuted,
+                                    fontSize: pixelMode ? 9.5 : 10,
+                                    fontWeight: "600",
+                                    fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                                  }}
+                                >
                                   {rec.recommendedThinking}
                                 </Text>
                               </View>
@@ -857,7 +917,14 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                             <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
                               · IQ {rec.intelligence} · Eff {rec.efficiency}
                             </Text>
-                            <Text style={{ color: mc.fg, fontSize: 11, fontWeight: "700" }}>
+                            <Text
+                              style={{
+                                color: mc.fg,
+                                fontSize: pixelMode ? 10 : 11,
+                                fontWeight: "700",
+                                fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                              }}
+                            >
                               · {modeLabel(rec.poolMode, pool?.weekly?.pace ?? null)}
                             </Text>
                           </View>
@@ -867,9 +934,9 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                           <Text
                             style={{
                               color: isTop ? colors.accent : colors.foregroundMuted,
-                              fontSize: 12,
+                              fontSize: pixelMode ? 11.5 : 12,
                               fontWeight: "700",
-                              fontFamily: monoFont(),
+                              fontFamily: pixelMode ? pixelBodyFont() : monoFont(),
                             }}
                           >
                             {rec.totalScore.toFixed(1)}
@@ -882,8 +949,8 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                             style={({ pressed }) => ({
                               paddingHorizontal: 10,
                               paddingVertical: 5,
-                              borderRadius: 7,
-                              borderWidth: 1,
+                              borderRadius: pixelMode ? 0 : 7,
+                              borderWidth: cardBorderW,
                               borderColor: justApplied
                                 ? colors.statusSuccess
                                 : isTop
@@ -901,8 +968,9 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                           >
                             <Text
                               style={{
-                                fontSize: 11.5,
+                                fontSize: pixelMode ? 10.5 : 11.5,
                                 fontWeight: "600",
+                                fontFamily: pixelMode ? pixelBodyFont() : undefined,
                                 color: justApplied || isTop ? colors.accentForeground : colors.foreground,
                               }}
                             >
@@ -943,8 +1011,8 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
           <View
             style={{
               backgroundColor: colors.surface1,
-              borderRadius: 12,
-              borderWidth: 1,
+              borderRadius: cardRadius,
+              borderWidth: cardBorderW,
               borderColor: colors.border,
               padding: 12,
               gap: 10,
@@ -962,7 +1030,14 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                   size={14}
                   color={colors.foregroundMuted}
                 />
-                <Text style={{ color: colors.foreground, fontSize: 12.5, fontWeight: "700" }}>
+                <Text
+                  style={{
+                    color: colors.foreground,
+                    fontSize: 12.5,
+                    fontWeight: "700",
+                    fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                  }}
+                >
                   Burn Pace &amp; Resets
                 </Text>
               </Pressable>
@@ -1171,7 +1246,7 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                           color: colors.foreground,
                           fontSize: 11.5,
                           fontFamily: monoFont(),
-                          colorScheme: "dark",
+                          colorScheme: isLightTheme ? "light" : "dark",
                         },
                       })
                     ) : (
@@ -1230,8 +1305,8 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                 <View
                   style={{
                     backgroundColor: "rgba(59, 130, 246, 0.1)",
-                    borderRadius: 10,
-                    borderWidth: 1,
+                    borderRadius: pixelMode ? 0 : 10,
+                    borderWidth: cardBorderW,
                     borderColor: "rgba(59, 130, 246, 0.35)",
                     padding: 10,
                     gap: 6,
@@ -1250,7 +1325,14 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                         color={colors.accent}
                       />
                       <Icon name="RefreshCw" size={12} color={colors.accent} />
-                      <Text style={{ color: colors.foreground, fontSize: 11.5, fontWeight: "700" }}>
+                      <Text
+                        style={{
+                          color: colors.foreground,
+                          fontSize: 11.5,
+                          fontWeight: "700",
+                          fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                        }}
+                      >
                         Banked Resets Ready ({totalResets})
                       </Text>
                     </View>
@@ -1279,8 +1361,8 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                               justifyContent: "space-between",
                               gap: 8,
                               backgroundColor: colors.surface0,
-                              borderRadius: 8,
-                              borderWidth: 1,
+                              borderRadius: pixelMode ? 0 : 8,
+                              borderWidth: cardBorderW,
                               borderColor: urgent
                                 ? "rgba(239, 68, 68, 0.45)"
                                 : soon
@@ -1291,10 +1373,24 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                             }}
                           >
                             <View style={{ flex: 1, gap: 2 }}>
-                              <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "700" }}>
+                              <Text
+                                style={{
+                                  color: colors.foreground,
+                                  fontSize: pixelMode ? 11 : 12,
+                                  fontWeight: "700",
+                                  fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                                }}
+                              >
                                 {pool.label} · {reset.count} {resetKindLabel(reset.kind, reset.count)}
                               </Text>
-                              <Text style={{ color: accent, fontSize: 11, fontWeight: "600", fontFamily: monoFont() }}>
+                              <Text
+                                style={{
+                                  color: accent,
+                                  fontSize: pixelMode ? 10 : 11,
+                                  fontWeight: "600",
+                                  fontFamily: pixelMode ? pixelBodyFont() : monoFont(),
+                                }}
+                              >
                                 {expLeft
                                   ? `Expires ${expDate} (${expLeft} left)`
                                   : "No expiry set"}
@@ -1308,13 +1404,20 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                                 style={{
                                   paddingHorizontal: 8,
                                   paddingVertical: 4,
-                                  borderRadius: 6,
+                                  borderRadius: pixelMode ? 0 : 6,
                                   borderWidth: 1,
                                   borderColor: colors.border,
                                   backgroundColor: colors.surface1,
                                 }}
                               >
-                                <Text style={{ color: colors.foreground, fontSize: 10.5, fontWeight: "600" }}>
+                                <Text
+                                  style={{
+                                    color: colors.foreground,
+                                    fontSize: pixelMode ? 9.5 : 10.5,
+                                    fontWeight: "600",
+                                    fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                                  }}
+                                >
                                   Mark used
                                 </Text>
                               </Pressable>
@@ -1323,11 +1426,18 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                                 style={{
                                   paddingHorizontal: 7,
                                   paddingVertical: 2.5,
-                                  borderRadius: 6,
+                                  borderRadius: pixelMode ? 0 : 6,
                                   backgroundColor: "rgba(52, 211, 153, 0.14)",
                                 }}
                               >
-                                <Text style={{ color: colors.statusSuccess, fontSize: 10, fontWeight: "700" }}>
+                                <Text
+                                  style={{
+                                    color: colors.statusSuccess,
+                                    fontSize: pixelMode ? 9.5 : 10,
+                                    fontWeight: "700",
+                                    fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                                  }}
+                                >
                                   LIVE
                                 </Text>
                               </View>
@@ -1349,6 +1459,7 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
                   poolCost={costByPool.get(pool.pool) ?? null}
                   costWindow={costWindow}
                   compact={compactMode}
+                  pixelMode={pixelMode}
                   onConsumeReset={handleConsumeReset}
                   colors={colors}
                 />
@@ -1372,6 +1483,7 @@ export function QuotaAdvisorPanel({ theme, tab, openSettings }: PanelProps) {
               loading={costsLoading}
               error={costsError}
               open={costsOpen}
+              pixelMode={pixelMode}
               onToggleOpen={() => setCostsOpen((v) => !v)}
               showModels={showCostModels}
               onToggleModels={() => setShowCostModels((v) => !v)}
@@ -1472,6 +1584,7 @@ function PoolCard({
   poolCost,
   costWindow,
   compact = false,
+  pixelMode = false,
   onConsumeReset,
   colors,
 }: {
@@ -1479,6 +1592,7 @@ function PoolCard({
   poolCost: PoolCostBreakdown | null;
   costWindow: CostWindow;
   compact?: boolean;
+  pixelMode?: boolean;
   onConsumeReset: (id: string) => void;
   colors: Colors;
 }) {
@@ -1513,8 +1627,8 @@ function PoolCard({
     <View
       style={{
         backgroundColor: colors.surface0,
-        borderRadius: 9,
-        borderWidth: 1,
+        borderRadius: pixelMode ? 0 : 9,
+        borderWidth: pixelMode ? 2 : 1,
         borderColor: colors.border,
         padding: 10,
         gap: 7,
@@ -1523,7 +1637,14 @@ function PoolCard({
       {/* Top Row: Name + Peak/Off-Peak Pill + Mode Badge */}
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, flex: 1 }}>
-          <Text style={{ color: colors.foreground, fontSize: 12.5, fontWeight: "700" }}>
+          <Text
+            style={{
+              color: colors.foreground,
+              fontSize: 12.5,
+              fontWeight: "700",
+              fontFamily: pixelMode ? pixelBodyFont() : undefined,
+            }}
+          >
             {pool.label}
           </Text>
           {pool.planLabel ? (
@@ -1534,12 +1655,12 @@ function PoolCard({
               style={{
                 paddingHorizontal: 6,
                 paddingVertical: 1.5,
-                borderRadius: 999,
+                borderRadius: pixelMode ? 0 : 999,
                 backgroundColor:
                   pool.peak.status === "peak" || pool.peak.status === "peak_soon"
                     ? "rgba(245, 158, 11, 0.16)"
                     : "rgba(52, 211, 153, 0.12)",
-                borderWidth: 1,
+                borderWidth: pixelMode ? 2 : 1,
                 borderColor:
                   pool.peak.status === "peak" || pool.peak.status === "peak_soon"
                     ? "rgba(245, 158, 11, 0.4)"
@@ -1554,6 +1675,7 @@ function PoolCard({
                       : colors.statusSuccess,
                   fontSize: 9.5,
                   fontWeight: "700",
+                  fontFamily: pixelMode ? pixelBodyFont() : undefined,
                 }}
               >
                 {pool.peak.badgeLabel}
@@ -1566,13 +1688,20 @@ function PoolCard({
           style={{
             paddingHorizontal: 8,
             paddingVertical: 2,
-            borderRadius: 999,
+            borderRadius: pixelMode ? 0 : 999,
             backgroundColor: mc.bg,
-            borderWidth: 1,
+            borderWidth: pixelMode ? 2 : 1,
             borderColor: mc.border,
           }}
         >
-          <Text style={{ color: mc.fg, fontSize: 10, fontWeight: "700" }}>
+          <Text
+            style={{
+              color: mc.fg,
+              fontSize: 10,
+              fontWeight: "700",
+              fontFamily: pixelMode ? pixelBodyFont() : undefined,
+            }}
+          >
             {modeLabel(pool.mode, pool.weekly?.pace ?? null)}
           </Text>
         </View>
@@ -1591,6 +1720,7 @@ function PoolCard({
           usedPct={pool.weekly.usedPct}
           resetText={formatDuration(pool.weekly.remainingHours)}
           fillColor={weeklyBarColor}
+          pixelMode={pixelMode}
           colors={colors}
         />
       ) : null}
@@ -1602,6 +1732,7 @@ function PoolCard({
           usedPct={pool.short.usedPct}
           resetText={formatDuration(pool.short.remainingHours)}
           fillColor={shortBarColor}
+          pixelMode={pixelMode}
           colors={colors}
         />
       ) : null}
@@ -1613,14 +1744,14 @@ function PoolCard({
           style={{
             paddingHorizontal: 9,
             paddingVertical: 6,
-            borderRadius: 8,
+            borderRadius: pixelMode ? 0 : 8,
             backgroundColor:
               pool.resetAdvice.action === "pop_now"
                 ? "rgba(52, 211, 153, 0.14)"
                 : pool.resetAdvice.severity === "urgent"
                   ? "rgba(239, 68, 68, 0.16)"
                   : "rgba(245, 158, 11, 0.14)",
-            borderWidth: 1,
+            borderWidth: pixelMode ? 2 : 1,
             borderColor:
               pool.resetAdvice.action === "pop_now"
                 ? "rgba(52, 211, 153, 0.4)"
@@ -1631,8 +1762,9 @@ function PoolCard({
         >
           <Text
             style={{
-              fontSize: 11.5,
+              fontSize: pixelMode ? 10.5 : 11.5,
               fontWeight: "700",
+              fontFamily: pixelMode ? pixelBodyFont() : undefined,
               color:
                 pool.resetAdvice.action === "pop_now"
                   ? colors.statusSuccess
@@ -1708,36 +1840,113 @@ function QuotaBarRow({
   usedPct,
   resetText,
   fillColor,
+  pixelMode = false,
   colors,
 }: {
   label: string;
   usedPct: number;
   resetText: string;
   fillColor: string;
+  pixelMode?: boolean;
   colors: Colors;
 }) {
   const clamped = Math.max(0, Math.min(100, usedPct));
+  const filledBlocks = Math.round(clamped / 10);
+  const crtScanlineStyle =
+    Platform.OS === "web"
+      ? ({
+          backgroundImage:
+            "repeating-linear-gradient(to bottom, rgba(0, 0, 0, 0.36) 0px, rgba(0, 0, 0, 0.36) 1px, transparent 1px, transparent 3px)",
+        } as Record<string, unknown>)
+      : null;
+  const crtGlowStyle =
+    Platform.OS === "web"
+      ? ({
+          boxShadow: `0 0 6px ${fillColor}aa, inset 0 1px 0 rgba(255, 255, 255, 0.35)`,
+        } as Record<string, unknown>)
+      : null;
+
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-      <Text style={{ color: colors.foregroundMuted, fontSize: 11, width: 44 }}>{label}</Text>
-      <View
-        style={{
-          flex: 1,
-          height: 5,
-          borderRadius: 999,
-          backgroundColor: colors.surface2,
-          overflow: "hidden",
-        }}
-      >
-        <View style={{ width: `${clamped}%`, height: "100%", borderRadius: 999, backgroundColor: fillColor }} />
-      </View>
       <Text
+        numberOfLines={1}
         style={{
           color: colors.foregroundMuted,
-          fontSize: 11,
-          width: 124,
+          fontSize: pixelMode ? 9.5 : 11,
+          width: pixelMode ? 60 : 44,
+          fontFamily: pixelMode ? pixelBodyFont() : undefined,
+        }}
+      >
+        {label}
+      </Text>
+      {pixelMode ? (
+        <View
+          style={{
+            flex: 1,
+            height: 12,
+            backgroundColor: "#090b0f",
+            borderWidth: 2,
+            borderColor: colors.border,
+            padding: 1.5,
+            position: "relative",
+            overflow: "hidden",
+          }}
+        >
+          <View style={{ flex: 1, flexDirection: "row", gap: 2 }}>
+            {Array.from({ length: 10 }, (_, idx) => {
+              const filled = idx < filledBlocks;
+              return (
+                <View
+                  key={idx}
+                  style={[
+                    {
+                      flex: 1,
+                      height: "100%",
+                      backgroundColor: filled ? fillColor : colors.surface2,
+                    },
+                    filled && crtGlowStyle ? (crtGlowStyle as object) : null,
+                  ]}
+                />
+              );
+            })}
+          </View>
+          {crtScanlineStyle ? (
+            <View
+              pointerEvents="none"
+              style={[
+                {
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                },
+                crtScanlineStyle as object,
+              ]}
+            />
+          ) : null}
+        </View>
+      ) : (
+        <View
+          style={{
+            flex: 1,
+            height: 5,
+            borderRadius: 999,
+            backgroundColor: colors.surface2,
+            overflow: "hidden",
+          }}
+        >
+          <View style={{ width: `${clamped}%`, height: "100%", borderRadius: 999, backgroundColor: fillColor }} />
+        </View>
+      )}
+      <Text
+        numberOfLines={1}
+        style={{
+          color: colors.foregroundMuted,
+          fontSize: pixelMode ? 9.5 : 11,
+          width: pixelMode ? 132 : 124,
           textAlign: "right",
-          fontFamily: monoFont(),
+          fontFamily: pixelMode ? pixelBodyFont() : monoFont(),
         }}
       >
         {usedPct.toFixed(0)}% used · {resetText}
@@ -1752,6 +1961,7 @@ function CostEstimatesCard({
   loading,
   error,
   open,
+  pixelMode = false,
   onToggleOpen,
   showModels,
   onToggleModels,
@@ -1763,6 +1973,7 @@ function CostEstimatesCard({
   loading: boolean;
   error: string | null;
   open: boolean;
+  pixelMode?: boolean;
   onToggleOpen: () => void;
   showModels: boolean;
   onToggleModels: () => void;
@@ -1777,12 +1988,20 @@ function CostEstimatesCard({
     : 0;
   const pct = (part: number) => (catTotal > 0 ? Math.max(0, (part / catTotal) * 100) : 0);
 
+  const crtScanlineStyle =
+    pixelMode && Platform.OS === "web"
+      ? ({
+          backgroundImage:
+            "repeating-linear-gradient(to bottom, rgba(0, 0, 0, 0.36) 0px, rgba(0, 0, 0, 0.36) 1px, transparent 1px, transparent 3px)",
+        } as Record<string, unknown>)
+      : null;
+
   return (
     <View
       style={{
         backgroundColor: colors.surface1,
-        borderRadius: 12,
-        borderWidth: 1,
+        borderRadius: pixelMode ? 0 : 12,
+        borderWidth: pixelMode ? 2 : 1,
         borderColor: colors.border,
         padding: 12,
         gap: 10,
@@ -1809,11 +2028,24 @@ function CostEstimatesCard({
             size={14}
             color={colors.foregroundMuted}
           />
-          <Text style={{ color: colors.foreground, fontSize: 12.5, fontWeight: "700" }}>
+          <Text
+            style={{
+              color: colors.foreground,
+              fontSize: 12.5,
+              fontWeight: "700",
+              fontFamily: pixelMode ? pixelBodyFont() : undefined,
+            }}
+          >
             API-Equivalent Cost
           </Text>
           {!open && costs ? (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontFamily: monoFont() }}>
+            <Text
+              style={{
+                color: colors.foregroundMuted,
+                fontSize: pixelMode ? 10 : 11,
+                fontFamily: pixelMode ? pixelBodyFont() : monoFont(),
+              }}
+            >
               · {costWindow} {formatUsd(costs.totalCostUsd)}
             </Text>
           ) : null}
@@ -1825,8 +2057,8 @@ function CostEstimatesCard({
             style={{
               flexDirection: "row",
               backgroundColor: colors.surface0,
-              borderRadius: 8,
-              borderWidth: 1,
+              borderRadius: pixelMode ? 0 : 8,
+              borderWidth: pixelMode ? 2 : 1,
               borderColor: colors.border,
               padding: 2,
               gap: 2,
@@ -1841,14 +2073,15 @@ function CostEstimatesCard({
                   style={{
                     paddingHorizontal: 8,
                     paddingVertical: 3.5,
-                    borderRadius: 6,
+                    borderRadius: pixelMode ? 0 : 6,
                     backgroundColor: active ? colors.surface2 : "transparent",
                   }}
                 >
                   <Text
                     style={{
-                      fontSize: 11,
+                      fontSize: pixelMode ? 10 : 11,
                       fontWeight: active ? "700" : "500",
+                      fontFamily: pixelMode ? pixelBodyFont() : undefined,
                       color: active ? colors.foreground : colors.foregroundMuted,
                     }}
                   >
@@ -1877,30 +2110,50 @@ function CostEstimatesCard({
               style={{
                 flex: 1,
                 backgroundColor: colors.surface0,
-                borderRadius: 9,
-                borderWidth: 1,
+                borderRadius: pixelMode ? 0 : 9,
+                borderWidth: pixelMode ? 2 : 1,
                 borderColor: colors.border,
                 padding: 9,
                 gap: 2,
               }}
             >
-              <Text style={{ color: colors.foregroundMuted, fontSize: 10.5 }}>Est. Value</Text>
+              <Text
+                style={{
+                  color: colors.foregroundMuted,
+                  fontSize: pixelMode ? 9.5 : 10.5,
+                  fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                }}
+              >
+                Est. Value
+              </Text>
               <Text
                 style={{
                   color: colors.foreground,
-                  fontSize: 16,
+                  fontSize: pixelMode ? 14 : 16,
                   fontWeight: "700",
-                  fontFamily: monoFont(),
+                  fontFamily: pixelMode ? pixelBodyFont() : monoFont(),
                 }}
               >
                 {formatUsd(costs.totalCostUsd)}
               </Text>
               {costs.speedPremiumUsd > 0.01 ? (
-                <Text style={{ color: colors.statusWarning, fontSize: 10 }}>
+                <Text
+                  style={{
+                    color: colors.statusWarning,
+                    fontSize: pixelMode ? 9 : 10,
+                    fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                  }}
+                >
                   +{formatUsd(costs.speedPremiumUsd)} fast
                 </Text>
               ) : (
-                <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
+                <Text
+                  style={{
+                    color: colors.foregroundMuted,
+                    fontSize: pixelMode ? 9 : 10,
+                    fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                  }}
+                >
                   {costs.records.toLocaleString("en-US")} turns
                 </Text>
               )}
@@ -1910,25 +2163,39 @@ function CostEstimatesCard({
               style={{
                 flex: 1,
                 backgroundColor: colors.surface0,
-                borderRadius: 9,
-                borderWidth: 1,
+                borderRadius: pixelMode ? 0 : 9,
+                borderWidth: pixelMode ? 2 : 1,
                 borderColor: colors.border,
                 padding: 9,
                 gap: 2,
               }}
             >
-              <Text style={{ color: colors.foregroundMuted, fontSize: 10.5 }}>Cache Saved</Text>
+              <Text
+                style={{
+                  color: colors.foregroundMuted,
+                  fontSize: pixelMode ? 9.5 : 10.5,
+                  fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                }}
+              >
+                Cache Saved
+              </Text>
               <Text
                 style={{
                   color: colors.statusSuccess,
-                  fontSize: 16,
+                  fontSize: pixelMode ? 14 : 16,
                   fontWeight: "700",
-                  fontFamily: monoFont(),
+                  fontFamily: pixelMode ? pixelBodyFont() : monoFont(),
                 }}
               >
                 {formatUsd(costs.cacheSavingsUsd)}
               </Text>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
+              <Text
+                style={{
+                  color: colors.foregroundMuted,
+                  fontSize: pixelMode ? 9 : 10,
+                  fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                }}
+              >
                 {costs.cacheHitPct.toFixed(0)}% cache hit
               </Text>
             </View>
@@ -1937,25 +2204,39 @@ function CostEstimatesCard({
               style={{
                 flex: 1,
                 backgroundColor: colors.surface0,
-                borderRadius: 9,
-                borderWidth: 1,
+                borderRadius: pixelMode ? 0 : 9,
+                borderWidth: pixelMode ? 2 : 1,
                 borderColor: colors.border,
                 padding: 9,
                 gap: 2,
               }}
             >
-              <Text style={{ color: colors.foregroundMuted, fontSize: 10.5 }}>Tokens</Text>
+              <Text
+                style={{
+                  color: colors.foregroundMuted,
+                  fontSize: pixelMode ? 9.5 : 10.5,
+                  fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                }}
+              >
+                Tokens
+              </Text>
               <Text
                 style={{
                   color: colors.foreground,
-                  fontSize: 16,
+                  fontSize: pixelMode ? 14 : 16,
                   fontWeight: "700",
-                  fontFamily: monoFont(),
+                  fontFamily: pixelMode ? pixelBodyFont() : monoFont(),
                 }}
               >
                 {formatCompactTokens(costs.totalTokens)}
               </Text>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
+              <Text
+                style={{
+                  color: colors.foregroundMuted,
+                  fontSize: pixelMode ? 9 : 10,
+                  fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                }}
+              >
                 {formatCompactTokens(costs.totals.outputTokens)} out
               </Text>
             </View>
@@ -1967,28 +2248,62 @@ function CostEstimatesCard({
               <View
                 style={{
                   flexDirection: "row",
-                  height: 6,
-                  borderRadius: 999,
+                  height: pixelMode ? 11 : 6,
+                  borderRadius: pixelMode ? 0 : 999,
+                  borderWidth: pixelMode ? 2 : 0,
+                  borderColor: colors.border,
+                  padding: pixelMode ? 1.5 : 0,
                   overflow: "hidden",
-                  backgroundColor: colors.surface2,
+                  position: "relative",
+                  backgroundColor: pixelMode ? "#090b0f" : colors.surface2,
                 }}
               >
                 <View style={{ width: `${pct(costs.categoryCostUsd.input)}%`, backgroundColor: colors.accent }} />
                 <View style={{ width: `${pct(costs.categoryCostUsd.cacheRead)}%`, backgroundColor: colors.statusSuccess }} />
                 <View style={{ width: `${pct(costs.categoryCostUsd.cacheWrite)}%`, backgroundColor: colors.statusWarning }} />
                 <View style={{ width: `${pct(costs.categoryCostUsd.output)}%`, backgroundColor: "#a855f7" }} />
+                {crtScanlineStyle ? (
+                  <View
+                    pointerEvents="none"
+                    style={[{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }, crtScanlineStyle as object]}
+                  />
+                ) : null}
               </View>
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
-                <Text style={{ color: colors.foregroundMuted, fontSize: 10.5 }}>
+                <Text
+                  style={{
+                    color: colors.foregroundMuted,
+                    fontSize: pixelMode ? 9.5 : 10.5,
+                    fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                  }}
+                >
                   In {formatUsd(costs.categoryCostUsd.input)}
                 </Text>
-                <Text style={{ color: colors.statusSuccess, fontSize: 10.5 }}>
+                <Text
+                  style={{
+                    color: colors.statusSuccess,
+                    fontSize: pixelMode ? 9.5 : 10.5,
+                    fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                  }}
+                >
                   Cache Rd {formatUsd(costs.categoryCostUsd.cacheRead)}
                 </Text>
-                <Text style={{ color: colors.statusWarning, fontSize: 10.5 }}>
+                <Text
+                  style={{
+                    color: colors.statusWarning,
+                    fontSize: pixelMode ? 9.5 : 10.5,
+                    fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                  }}
+                >
                   Cache Wr {formatUsd(costs.categoryCostUsd.cacheWrite)}
                 </Text>
-                <Text style={{ color: "#a855f7", fontSize: 10.5 }}>
+                <Text
+                  style={{
+                    color: "#a855f7",
+                    fontSize: pixelMode ? 9.5 : 10.5,
+                    fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                  }}
+                >
                   Out {formatUsd(costs.categoryCostUsd.output)}
                 </Text>
               </View>
@@ -2001,13 +2316,14 @@ function CostEstimatesCard({
               {costs.byPool.map((p) => {
                 const share =
                   costs.totalCostUsd > 0 ? Math.min(100, (p.costUsd / costs.totalCostUsd) * 100) : 0;
+                const filledSegs = Math.round(share / 10);
                 return (
                   <View
                     key={p.pool}
                     style={{
                       backgroundColor: colors.surface0,
-                      borderRadius: 8,
-                      borderWidth: 1,
+                      borderRadius: pixelMode ? 0 : 8,
+                      borderWidth: pixelMode ? 2 : 1,
                       borderColor: colors.border,
                       paddingHorizontal: 9,
                       paddingVertical: 7,
@@ -2022,18 +2338,32 @@ function CostEstimatesCard({
                         gap: 8,
                       }}
                     >
-                      <Text style={{ color: colors.foreground, fontSize: 11.5, fontWeight: "600", flex: 1 }}>
+                      <Text
+                        style={{
+                          color: colors.foreground,
+                          fontSize: pixelMode ? 10.5 : 11.5,
+                          fontWeight: "600",
+                          fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                          flex: 1,
+                        }}
+                      >
                         {p.label}
                       </Text>
-                      <Text style={{ color: colors.foregroundMuted, fontSize: 10.5, fontFamily: monoFont() }}>
+                      <Text
+                        style={{
+                          color: colors.foregroundMuted,
+                          fontSize: pixelMode ? 9.5 : 10.5,
+                          fontFamily: pixelMode ? pixelBodyFont() : monoFont(),
+                        }}
+                      >
                         {formatCompactTokens(p.totalTokens)} · {p.cacheHitPct.toFixed(0)}% hit
                       </Text>
                       <Text
                         style={{
                           color: colors.foreground,
-                          fontSize: 11.5,
+                          fontSize: pixelMode ? 10.5 : 11.5,
                           fontWeight: "700",
-                          fontFamily: monoFont(),
+                          fontFamily: pixelMode ? pixelBodyFont() : monoFont(),
                           minWidth: 56,
                           textAlign: "right",
                         }}
@@ -2041,23 +2371,56 @@ function CostEstimatesCard({
                         {formatUsd(p.costUsd)}
                       </Text>
                     </View>
-                    <View
-                      style={{
-                        height: 3.5,
-                        borderRadius: 999,
-                        backgroundColor: colors.surface2,
-                        overflow: "hidden",
-                      }}
-                    >
+                    {pixelMode ? (
                       <View
                         style={{
-                          width: `${share}%`,
-                          height: "100%",
-                          borderRadius: 999,
-                          backgroundColor: colors.accent,
+                          height: 9,
+                          backgroundColor: "#090b0f",
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                          padding: 1,
+                          position: "relative",
+                          overflow: "hidden",
                         }}
-                      />
-                    </View>
+                      >
+                        <View style={{ flex: 1, flexDirection: "row", gap: 2 }}>
+                          {Array.from({ length: 10 }, (_, idx) => (
+                            <View
+                              key={idx}
+                              style={{
+                                flex: 1,
+                                height: "100%",
+                                backgroundColor: idx < filledSegs ? colors.accent : colors.surface2,
+                              }}
+                            />
+                          ))}
+                        </View>
+                        {crtScanlineStyle ? (
+                          <View
+                            pointerEvents="none"
+                            style={[{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }, crtScanlineStyle as object]}
+                          />
+                        ) : null}
+                      </View>
+                    ) : (
+                      <View
+                        style={{
+                          height: 3.5,
+                          borderRadius: 999,
+                          backgroundColor: colors.surface2,
+                          overflow: "hidden",
+                        }}
+                      >
+                        <View
+                          style={{
+                            width: `${share}%`,
+                            height: "100%",
+                            borderRadius: 999,
+                            backgroundColor: colors.accent,
+                          }}
+                        />
+                      </View>
+                    )}
                   </View>
                 );
               })}
@@ -2072,7 +2435,14 @@ function CostEstimatesCard({
           {costs.byModel.length > 0 ? (
             <View style={{ gap: 6 }}>
               <Pressable onPress={onToggleModels} style={{ alignSelf: "flex-start", paddingVertical: 2 }}>
-                <Text style={{ color: colors.accent, fontSize: 11.5, fontWeight: "600" }}>
+                <Text
+                  style={{
+                    color: colors.accent,
+                    fontSize: pixelMode ? 10.5 : 11.5,
+                    fontWeight: "600",
+                    fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                  }}
+                >
                   {showModels ? "Hide model breakdown" : `Show top ${costs.byModel.length} models`}
                 </Text>
               </Pressable>
@@ -2089,16 +2459,21 @@ function CostEstimatesCard({
                         gap: 8,
                         paddingHorizontal: 8,
                         paddingVertical: 5,
-                        borderRadius: 7,
+                        borderRadius: pixelMode ? 0 : 7,
                         backgroundColor: colors.surface0,
-                        borderWidth: 1,
+                        borderWidth: pixelMode ? 2 : 1,
                         borderColor: colors.border,
                       }}
                     >
                       <View style={{ flex: 1, gap: 1 }}>
                         <Text
                           numberOfLines={1}
-                          style={{ color: colors.foreground, fontSize: 11, fontWeight: "600" }}
+                          style={{
+                            color: colors.foreground,
+                            fontSize: pixelMode ? 10 : 11,
+                            fontWeight: "600",
+                            fontFamily: pixelMode ? pixelBodyFont() : undefined,
+                          }}
                         >
                           {m.model}
                         </Text>
@@ -2109,9 +2484,9 @@ function CostEstimatesCard({
                       <Text
                         style={{
                           color: m.unpriced ? colors.foregroundMuted : colors.foreground,
-                          fontSize: 11,
+                          fontSize: pixelMode ? 10 : 11,
                           fontWeight: "700",
-                          fontFamily: monoFont(),
+                          fontFamily: pixelMode ? pixelBodyFont() : monoFont(),
                         }}
                       >
                         {m.unpriced ? "unpriced" : formatUsd(m.costUsd)}
