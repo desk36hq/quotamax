@@ -9,11 +9,6 @@ import {
   discoverAlibaba,
   fetchAlibabaUsage,
 } from "./server/alibabaUsage";
-import {
-  antigravityInputSchema,
-  discoverAntigravity,
-  fetchAntigravityUsage,
-} from "./server/antigravityUsage";
 import { CostEstimatorService } from "./server/costEstimator";
 import { createQuotaMaxAgentTools } from "./server/paseoAgentTools";
 import { getSkillStatus, setSkillVariant } from "./server/paseoSkillInstaller";
@@ -44,15 +39,10 @@ export default function contribute(server: PluginServerContext) {
     fetch: fetchAlibabaUsage,
   });
 
-  // Restores Antigravity quota tracking on Paseo 0.18+ via the official `agy -p /usage` CLI.
-  server.registerUsageSource({
-    id: "antigravity",
-    label: "Antigravity",
-    providers: ["antigravity"],
-    input: antigravityInputSchema,
-    discover: (scope) => (scope.kind === "global" ? discoverAntigravity() : Promise.resolve([])),
-    fetch: fetchAntigravityUsage,
-  });
+  // Note: Paseo 0.19+ ships a built-in `antigravity` usage source and rejects
+  // duplicate registrations with `Duplicate usage source: antigravity`.
+  // Older Paseo releases (0.17–0.18) are still supported via `agy -p /usage`
+  // fallback inside `createPaseoQuotaSource()`.
 
   const readSettings = async () => {
     const state = await settingsHandle.read();
