@@ -110,6 +110,9 @@ function finiteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+const EMPTY_CONTEXT_TIERS: readonly ContextTier[] = [];
+const CONTEXT_TIER_PREFIX = "input_cost_per_token_above_";
+
 // Missing cache rates fall back to input pricing, and a missing 1-hour write rate to the 5-minute one.
 function readTokenRates(
   entry: LiteLlmEntry,
@@ -117,32 +120,59 @@ function readTokenRates(
   standard?: TokenRates,
   outputFallback?: number
 ): TokenRates | null {
-  const input = finiteNumber(entry[`input_cost_per_token${suffix}`]);
-  const output = finiteNumber(entry[`output_cost_per_token${suffix}`]) ?? outputFallback ?? null;
-  if (input === null || output === null) return null;
-  const cacheRate = (
-    name: string,
-    field: "cacheReadCostPerToken" | "cacheCreationCostPerToken" | "cacheCreation1hCostPerToken",
-    fallback = input
-  ) =>
-    finiteNumber(entry[`${name}${suffix}`]) ??
-    (standard !== undefined && standard.inputCostPerToken > 0
-      ? (standard[field] / standard.inputCostPerToken) * input
-      : fallback);
-  const cacheCreationCostPerToken = cacheRate(
-    "cache_creation_input_token_cost",
-    "cacheCreationCostPerToken"
+  const isBase = suffix.length === 0;
+  const input = finiteNumber(
+    isBase ? entry["input_cost_per_token"] : entry[`input_cost_per_token${suffix}`]
   );
+  const output =
+    finiteNumber(
+      isBase ? entry["output_cost_per_token"] : entry[`output_cost_per_token${suffix}`]
+    ) ??
+    outputFallback ??
+    null;
+  if (input === null || output === null) return null;
+
+  const hasStdRatio = standard !== undefined && standard.inputCostPerToken > 0;
+  const rawRead = finiteNumber(
+    isBase ? entry["cache_read_input_token_cost"] : entry[`cache_read_input_token_cost${suffix}`]
+  );
+  const cacheReadCostPerToken =
+    rawRead !== null
+      ? rawRead
+      : hasStdRatio
+        ? (standard.cacheReadCostPerToken / standard.inputCostPerToken) * input
+        : input;
+
+  const rawCreate = finiteNumber(
+    isBase
+      ? entry["cache_creation_input_token_cost"]
+      : entry[`cache_creation_input_token_cost${suffix}`]
+  );
+  const cacheCreationCostPerToken =
+    rawCreate !== null
+      ? rawCreate
+      : hasStdRatio
+        ? (standard.cacheCreationCostPerToken / standard.inputCostPerToken) * input
+        : input;
+
+  const rawCreate1h = finiteNumber(
+    isBase
+      ? entry["cache_creation_input_token_cost_above_1hr"]
+      : entry[`cache_creation_input_token_cost_above_1hr${suffix}`]
+  );
+  const cacheCreation1hCostPerToken =
+    rawCreate1h !== null
+      ? rawCreate1h
+      : hasStdRatio
+        ? (standard.cacheCreation1hCostPerToken / standard.inputCostPerToken) * input
+        : cacheCreationCostPerToken;
+
   return {
     inputCostPerToken: input,
     outputCostPerToken: output,
-    cacheReadCostPerToken: cacheRate("cache_read_input_token_cost", "cacheReadCostPerToken"),
+    cacheReadCostPerToken,
     cacheCreationCostPerToken,
-    cacheCreation1hCostPerToken: cacheRate(
-      "cache_creation_input_token_cost_above_1hr",
-      "cacheCreation1hCostPerToken",
-      cacheCreationCostPerToken
-    ),
+    cacheCreation1hCostPerToken,
   };
 }
 
@@ -179,22 +209,28 @@ const CONTEXT_TIER_INPUT_KEY =
   /^input_cost_per_token_above_(\d{1,7})k_tokens(?:_priority|_ultrafast)?$/;
 
 // Fields a tier omits fall back to base rates, so a priority-only tier still prices standard requests at base.
-function readContextTiers(entry: LiteLlmEntry, base: TokenRates): ContextTier[] {
-  const thresholds = new Set<string>();
-  for (const key of Object.keys(entry)) {
+function readContextTiers(entry: LiteLlmEntry, base: TokenRates): readonly ContextTier[] {
+  let thresholds: Set<string> | null = null;
+  for (const key in entry) {
+    if (!key.startsWith(CONTEXT_TIER_PREFIX)) continue;
     const match = CONTEXT_TIER_INPUT_KEY.exec(key);
-    if (match !== null) thresholds.add(match[1]!);
+    if (match !== null) {
+      if (thresholds === null) thresholds = new Set();
+      thresholds.add(match[1]!);
+    }
   }
-  return [...thresholds]
-    .map((threshold) => {
-      const suffix = `_above_${threshold}k_tokens`;
-      const standard = readTokenRates(entry, suffix, base, base.outputCostPerToken) ?? base;
-      return {
-        thresholdTokens: Number(threshold) * 1_000,
-        rate: readSpeedRates(entry, standard, suffix),
-      };
-    })
-    .sort((a, b) => b.thresholdTokens - a.thresholdTokens);
+  if (thresholds === null) return EMPTY_CONTEXT_TIERS;
+  const tiers: ContextTier[] = [];
+  for (const threshold of thresholds) {
+    const suffix = `_above_${threshold}k_tokens`;
+    const standard = readTokenRates(entry, suffix, base, base.outputCostPerToken) ?? base;
+    tiers.push({
+      thresholdTokens: Number(threshold) * 1_000,
+      rate: readSpeedRates(entry, standard, suffix),
+    });
+  }
+  if (tiers.length > 1) tiers.sort((a, b) => b.thresholdTokens - a.thresholdTokens);
+  return tiers;
 }
 
 // LiteLLM prefixes for the model makers' own APIs; their price beats a cloud's or reseller's for a bare name.
@@ -395,9 +431,18 @@ function promptTokens(totals: UsageTokenTotals): number {
 }
 
 // A tier without the requested speed keeps the base tier's rate for that speed.
-function ratesAt(rate: ModelRate, speed: UsageSpeed, totals: UsageTokenTotals): TokenRates {
-  const prompt = promptTokens(totals);
-  const tier = rate.contextTiers.find((t) => prompt > t.thresholdTokens)?.rate;
+export function ratesAt(rate: ModelRate, speed: UsageSpeed, totals: UsageTokenTotals): TokenRates {
+  const tiers = rate.contextTiers;
+  let tier: SpeedRates | undefined;
+  if (tiers.length > 0) {
+    const prompt = promptTokens(totals);
+    for (let i = 0; i < tiers.length; i++) {
+      if (prompt > tiers[i]!.thresholdTokens) {
+        tier = tiers[i]!.rate;
+        break;
+      }
+    }
+  }
   if (speed === "standard") return tier ?? rate;
   return tier?.[speed] ?? rate[speed] ?? tier ?? rate;
 }

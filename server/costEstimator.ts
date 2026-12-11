@@ -19,12 +19,12 @@ import type {
   PoolCostBreakdown,
 } from "../shared/types";
 import {
-  cacheSavingsUsd,
   createOverrideRateTable,
   lookupRate,
   parseOpenRouterRateTable,
   parseRateTable,
-  priceUsage,
+  ratesAt,
+  type ModelRate,
   type RateTable,
   type UsageCategoryCost,
   type UsageModelPriceOverride,
@@ -175,16 +175,19 @@ export function mapRecordToPool(record: Pick<UsageRecord, "provider" | "model">)
  */
 export function deduplicateRecords(records: readonly UsageRecord[]): UsageRecord[] {
   const seen = new Map<string, UsageRecord>();
+  let cloned: Set<string> | null = null;
   const unkeyed: UsageRecord[] = [];
 
-  for (const record of records) {
-    if (record.dedupeKey === null) {
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i]!;
+    const key = record.dedupeKey;
+    if (key === null) {
       unkeyed.push(record);
       continue;
     }
-    const prev = seen.get(record.dedupeKey);
-    if (!prev) {
-      seen.set(record.dedupeKey, record);
+    const prev = seen.get(key);
+    if (prev === undefined) {
+      seen.set(key, record);
       continue;
     }
     const a = prev.totals;
@@ -197,21 +200,56 @@ export function deduplicateRecords(records: readonly UsageRecord[]): UsageRecord
       prev.cacheCreation1hTokens ?? 0,
       record.cacheCreation1hTokens ?? 0
     );
-    seen.set(record.dedupeKey, {
-      ...prev,
-      ...(cacheCreation1hTokens > 0 ? { cacheCreation1hTokens } : {}),
-      totals: {
-        uncachedInputTokens: Math.max(a.uncachedInputTokens, b.uncachedInputTokens),
-        cachedInputTokens: Math.max(a.cachedInputTokens, b.cachedInputTokens),
-        cacheCreationTokens: Math.max(a.cacheCreationTokens, b.cacheCreationTokens),
-        outputTokens: Math.max(a.outputTokens, b.outputTokens),
-        reasoningTokens: Math.max(a.reasoningTokens, b.reasoningTokens),
-      },
-      reportedCostUsd,
-    });
+
+    // Fast path: prev already dominates record in every channel
+    if (
+      b.uncachedInputTokens <= a.uncachedInputTokens &&
+      b.cachedInputTokens <= a.cachedInputTokens &&
+      b.cacheCreationTokens <= a.cacheCreationTokens &&
+      b.outputTokens <= a.outputTokens &&
+      b.reasoningTokens <= a.reasoningTokens &&
+      reportedCostUsd === prev.reportedCostUsd &&
+      cacheCreation1hTokens === (prev.cacheCreation1hTokens ?? 0)
+    ) {
+      continue;
+    }
+
+    if (cloned !== null && cloned.has(key)) {
+      const mPrev = prev as {
+        totals: { -readonly [K in keyof UsageTokenTotals]: number };
+        reportedCostUsd: number | null;
+        cacheCreation1hTokens?: number;
+      };
+      if (b.uncachedInputTokens > mPrev.totals.uncachedInputTokens) mPrev.totals.uncachedInputTokens = b.uncachedInputTokens;
+      if (b.cachedInputTokens > mPrev.totals.cachedInputTokens) mPrev.totals.cachedInputTokens = b.cachedInputTokens;
+      if (b.cacheCreationTokens > mPrev.totals.cacheCreationTokens) mPrev.totals.cacheCreationTokens = b.cacheCreationTokens;
+      if (b.outputTokens > mPrev.totals.outputTokens) mPrev.totals.outputTokens = b.outputTokens;
+      if (b.reasoningTokens > mPrev.totals.reasoningTokens) mPrev.totals.reasoningTokens = b.reasoningTokens;
+      mPrev.reportedCostUsd = reportedCostUsd;
+      if (cacheCreation1hTokens > 0) mPrev.cacheCreation1hTokens = cacheCreation1hTokens;
+    } else {
+      if (cloned === null) cloned = new Set();
+      cloned.add(key);
+      seen.set(key, {
+        ...prev,
+        ...(cacheCreation1hTokens > 0 ? { cacheCreation1hTokens } : {}),
+        totals: {
+          uncachedInputTokens: Math.max(a.uncachedInputTokens, b.uncachedInputTokens),
+          cachedInputTokens: Math.max(a.cachedInputTokens, b.cachedInputTokens),
+          cacheCreationTokens: Math.max(a.cacheCreationTokens, b.cacheCreationTokens),
+          outputTokens: Math.max(a.outputTokens, b.outputTokens),
+          reasoningTokens: Math.max(a.reasoningTokens, b.reasoningTokens),
+        },
+        reportedCostUsd,
+      });
+    }
   }
 
-  return [...seen.values(), ...unkeyed];
+  const out: UsageRecord[] = new Array(seen.size + unkeyed.length);
+  let idx = 0;
+  for (const r of seen.values()) out[idx++] = r;
+  for (let i = 0; i < unkeyed.length; i++) out[idx++] = unkeyed[i]!;
+  return out;
 }
 
 function emptyTotals(): { -readonly [K in keyof UsageTokenTotals]: number } {
@@ -231,11 +269,11 @@ function sumTokens(t: UsageTokenTotals): number {
 function computeCacheHitPct(t: UsageTokenTotals): number {
   const prompt = t.uncachedInputTokens + t.cachedInputTokens + t.cacheCreationTokens;
   if (prompt <= 0) return 0;
-  return Number(((t.cachedInputTokens / prompt) * 100).toFixed(1));
+  return Math.round((t.cachedInputTokens / prompt) * 1000) / 10;
 }
 
 function roundUsd(v: number): number {
-  return Number(v.toFixed(4));
+  return Math.round(v * 10_000) / 10_000;
 }
 
 export function aggregateCostSummary(
@@ -283,40 +321,103 @@ export function aggregateCostSummary(
 
   const poolMap = new Map<string, PoolAcc>();
   const modelMap = new Map<string, ModelAcc>();
+  // Per-call cache for (rateModel, model) -> resolved ModelRate | null, avoiding 3-6x Map/normalize lookups per record
+  const rateCache = new Map<string, ModelRate | null>();
+  const poolNameCache = new Map<string, string>();
 
-  for (const record of deduped) {
-    // Use LiteLLM rate table first; fall back to built-in 2026 rates only when unlisted
-    const hasLiveRate =
-      (record.rateModel !== undefined && lookupRate(rates, record.rateModel) !== null) ||
-      lookupRate(rates, record.model) !== null;
-    const effectiveTable = hasLiveRate ? rates : FALLBACK_RATE_TABLE;
-
-    const priced = priceUsage(effectiveTable, record);
-    const saved = cacheSavingsUsd(effectiveTable, record);
-
-    totalCostUsd += priced.costUsd;
-    totalCacheSavingsUsd += saved;
-    totalSpeedPremiumUsd += priced.speedPremiumUsd;
-
-    if (priced.categoryCostUsd) {
-      category.input += priced.categoryCostUsd.input;
-      category.cacheRead += priced.categoryCostUsd.cacheRead;
-      category.cacheWrite += priced.categoryCostUsd.cacheWrite;
-      category.output += priced.categoryCostUsd.output;
+  for (let i = 0; i < deduped.length; i++) {
+    const record = deduped[i]!;
+    const rModel = record.rateModel;
+    const rateKey = rModel !== undefined ? `${rModel}\0${record.model}` : record.model;
+    let rate = rateCache.get(rateKey);
+    if (rate === undefined) {
+      rate =
+        (rModel !== undefined ? lookupRate(rates, rModel) : null) ??
+        lookupRate(rates, record.model) ??
+        (rModel !== undefined ? lookupRate(FALLBACK_RATE_TABLE, rModel) : null) ??
+        lookupRate(FALLBACK_RATE_TABLE, record.model);
+      rateCache.set(rateKey, rate);
     }
 
-    if (priced.costSource === "unpriced") {
+    const rt = record.totals;
+    const reported =
+      record.reportedCostUsd !== null && Number.isFinite(record.reportedCostUsd)
+        ? record.reportedCostUsd
+        : null;
+
+    let recCostUsd = 0;
+    let recSavedUsd = 0;
+    let recSpeedPremiumUsd = 0;
+    let recUnpriced = false;
+
+    if (rate === null) {
+      if (reported !== null) {
+        recCostUsd = reported;
+      } else {
+        recUnpriced = true;
+      }
+    } else {
+      const tr = ratesAt(rate, record.speed, rt);
+      const oneHour = Math.min(record.cacheCreation1hTokens ?? 0, rt.cacheCreationTokens);
+      const cIn = rt.uncachedInputTokens * tr.inputCostPerToken;
+      const cRead = rt.cachedInputTokens * tr.cacheReadCostPerToken;
+      const cWrite =
+        (rt.cacheCreationTokens - oneHour) * tr.cacheCreationCostPerToken +
+        oneHour * tr.cacheCreation1hCostPerToken;
+      const cOut = rt.outputTokens * tr.outputCostPerToken;
+      const listCostUsd = cIn + cRead + cWrite + cOut;
+
+      const diffRate = tr.inputCostPerToken - tr.cacheReadCostPerToken;
+      if (diffRate > 0 && rt.cachedInputTokens > 0) {
+        recSavedUsd = rt.cachedInputTokens * diffRate;
+      }
+
+      if (reported !== null && listCostUsd <= 0) {
+        recCostUsd = reported;
+      } else {
+        let premiumUsd = 0;
+        if (record.speed !== "standard") {
+          const stdTr = ratesAt(rate, "standard", rt);
+          const stdCostUsd =
+            rt.uncachedInputTokens * stdTr.inputCostPerToken +
+            rt.cachedInputTokens * stdTr.cacheReadCostPerToken +
+            (rt.cacheCreationTokens - oneHour) * stdTr.cacheCreationCostPerToken +
+            oneHour * stdTr.cacheCreation1hCostPerToken +
+            rt.outputTokens * stdTr.outputCostPerToken;
+          premiumUsd = listCostUsd - stdCostUsd;
+        }
+        const scale = reported === null ? 1 : reported / listCostUsd;
+        recCostUsd = reported ?? listCostUsd;
+        recSpeedPremiumUsd = premiumUsd * scale;
+        category.input += cIn * scale;
+        category.cacheRead += cRead * scale;
+        category.cacheWrite += cWrite * scale;
+        category.output += cOut * scale;
+      }
+    }
+
+    totalCostUsd += recCostUsd;
+    totalCacheSavingsUsd += recSavedUsd;
+    totalSpeedPremiumUsd += recSpeedPremiumUsd;
+
+    if (recUnpriced) {
       unpricedRecords += 1;
       unpricedModels.add(record.model);
     }
 
-    totals.uncachedInputTokens += record.totals.uncachedInputTokens;
-    totals.cachedInputTokens += record.totals.cachedInputTokens;
-    totals.cacheCreationTokens += record.totals.cacheCreationTokens;
-    totals.outputTokens += record.totals.outputTokens;
-    totals.reasoningTokens += record.totals.reasoningTokens;
+    totals.uncachedInputTokens += rt.uncachedInputTokens;
+    totals.cachedInputTokens += rt.cachedInputTokens;
+    totals.cacheCreationTokens += rt.cacheCreationTokens;
+    totals.outputTokens += rt.outputTokens;
+    totals.reasoningTokens += rt.reasoningTokens;
 
-    const pool = mapRecordToPool(record);
+    const mKey = `${record.provider}\0${record.model}`;
+    let pool = poolNameCache.get(mKey);
+    if (pool === undefined) {
+      pool = mapRecordToPool(record);
+      poolNameCache.set(mKey, pool);
+    }
+
     let pAcc = poolMap.get(pool);
     if (!pAcc) {
       pAcc = {
@@ -330,17 +431,16 @@ export function aggregateCostSummary(
       };
       poolMap.set(pool, pAcc);
     }
-    pAcc.costUsd += priced.costUsd;
-    pAcc.cacheSavingsUsd += saved;
+    pAcc.costUsd += recCostUsd;
+    pAcc.cacheSavingsUsd += recSavedUsd;
     pAcc.records += 1;
-    if (priced.costSource === "unpriced") pAcc.unpricedRecords += 1;
-    pAcc.totals.uncachedInputTokens += record.totals.uncachedInputTokens;
-    pAcc.totals.cachedInputTokens += record.totals.cachedInputTokens;
-    pAcc.totals.cacheCreationTokens += record.totals.cacheCreationTokens;
-    pAcc.totals.outputTokens += record.totals.outputTokens;
-    pAcc.totals.reasoningTokens += record.totals.reasoningTokens;
+    if (recUnpriced) pAcc.unpricedRecords += 1;
+    pAcc.totals.uncachedInputTokens += rt.uncachedInputTokens;
+    pAcc.totals.cachedInputTokens += rt.cachedInputTokens;
+    pAcc.totals.cacheCreationTokens += rt.cacheCreationTokens;
+    pAcc.totals.outputTokens += rt.outputTokens;
+    pAcc.totals.reasoningTokens += rt.reasoningTokens;
 
-    const mKey = `${record.provider}\0${record.model}`;
     let mAcc = modelMap.get(mKey);
     if (!mAcc) {
       mAcc = {
@@ -351,19 +451,19 @@ export function aggregateCostSummary(
         cacheSavingsUsd: 0,
         totals: emptyTotals(),
         records: 0,
-        unpriced: priced.costSource === "unpriced",
+        unpriced: recUnpriced,
       };
       modelMap.set(mKey, mAcc);
     }
-    mAcc.costUsd += priced.costUsd;
-    mAcc.cacheSavingsUsd += saved;
+    mAcc.costUsd += recCostUsd;
+    mAcc.cacheSavingsUsd += recSavedUsd;
     mAcc.records += 1;
-    if (priced.costSource !== "unpriced") mAcc.unpriced = false;
-    mAcc.totals.uncachedInputTokens += record.totals.uncachedInputTokens;
-    mAcc.totals.cachedInputTokens += record.totals.cachedInputTokens;
-    mAcc.totals.cacheCreationTokens += record.totals.cacheCreationTokens;
-    mAcc.totals.outputTokens += record.totals.outputTokens;
-    mAcc.totals.reasoningTokens += record.totals.reasoningTokens;
+    if (!recUnpriced) mAcc.unpriced = false;
+    mAcc.totals.uncachedInputTokens += rt.uncachedInputTokens;
+    mAcc.totals.cachedInputTokens += rt.cachedInputTokens;
+    mAcc.totals.cacheCreationTokens += rt.cacheCreationTokens;
+    mAcc.totals.outputTokens += rt.outputTokens;
+    mAcc.totals.reasoningTokens += rt.reasoningTokens;
   }
 
   const byPool: PoolCostBreakdown[] = [...poolMap.values()]
@@ -434,9 +534,12 @@ export class CostEstimatorService {
   >();
   private readonly summaryInflight = new Map<CostWindow, Promise<CostEstimateSummary>>();
 
-  constructor(options?: { roots?: UsageScanRoots; ratesCachePath?: string }) {
-    this.scanner = new LocalUsageScanner(options?.roots);
+  constructor(options?: { roots?: UsageScanRoots; ratesCachePath?: string; scanCachePath?: string }) {
     this.ratesCachePath = options?.ratesCachePath ?? defaultRatesCachePath();
+    const scanCachePath =
+      options?.scanCachePath ??
+      (options?.roots ? undefined : path.join(path.dirname(this.ratesCachePath), "usage-scan-cache.json"));
+    this.scanner = new LocalUsageScanner(options?.roots, scanCachePath ? { cachePath: scanCachePath } : undefined);
   }
 
   async getSummary(window: CostWindow = "7d", refresh = false): Promise<CostEstimateSummary> {
@@ -530,14 +633,27 @@ export class CostEstimatorService {
   private async writeRatesCache(
     fetchedAtMs: number,
     source: "litellm" | "openrouter",
-    document: unknown
+    table: RateTable
   ): Promise<void> {
     try {
       fs.mkdirSync(path.dirname(this.ratesCachePath), { recursive: true });
+      // Deduplicate shared ModelRate objects (bare aliases point to the same rate object)
+      const uniqueRates: ModelRate[] = [];
+      const rateIds = new Map<ModelRate, number>();
+      const keys: Array<[string, number]> = [];
+      for (const [k, rate] of table) {
+        let id = rateIds.get(rate);
+        if (id === undefined) {
+          id = uniqueRates.length;
+          rateIds.set(rate, id);
+          uniqueRates.push(rate);
+        }
+        keys.push([k, id]);
+      }
       const tmpPath = `${this.ratesCachePath}.${process.pid}.${Date.now()}.tmp`;
       await fsp.writeFile(
         tmpPath,
-        JSON.stringify({ fetchedAtMs, source, document }),
+        JSON.stringify({ version: 2, fetchedAtMs, source, rates: uniqueRates, keys }),
         "utf8"
       );
       await fsp.rename(tmpPath, this.ratesCachePath);
@@ -552,23 +668,41 @@ export class CostEstimatorService {
     let staleFetchedAt: number | null = this.ratesFetchedAtMs;
     let staleSource: CostRatesSource = this.ratesSource;
 
-    // 1. Try disk cache first
+    // 1. Try disk cache first (supports both compact v2 parsed cache and legacy v1 raw document)
     if (!staleTable) {
       try {
         const raw = await fsp.readFile(this.ratesCachePath, "utf8");
         const parsed = JSON.parse(raw) as {
+          version?: number;
           fetchedAtMs?: number;
           source?: "litellm" | "openrouter";
+          rates?: ModelRate[];
+          keys?: Array<[string, number]>;
           document?: unknown;
         };
-        if (typeof parsed.fetchedAtMs === "number" && parsed.document) {
+        if (typeof parsed.fetchedAtMs === "number") {
           const src: "litellm" | "openrouter" =
             parsed.source === "openrouter" ? "openrouter" : "litellm";
-          const table =
-            src === "openrouter"
-              ? parseOpenRouterRateTable(parsed.document)
-              : parseRateTable(parsed.document);
-          if (table.size > 0) {
+          let table: RateTable | null = null;
+          if (parsed.version === 2 && Array.isArray(parsed.rates) && Array.isArray(parsed.keys)) {
+            const map = new Map<string, ModelRate>();
+            for (let i = 0; i < parsed.keys.length; i++) {
+              const pair = parsed.keys[i]!;
+              const rate = parsed.rates[pair[1]];
+              if (rate) map.set(pair[0], rate);
+            }
+            table = map;
+          } else if (parsed.document) {
+            table =
+              src === "openrouter"
+                ? parseOpenRouterRateTable(parsed.document)
+                : parseRateTable(parsed.document);
+            // Upgrade legacy 4MB raw cache to compact v2 in background
+            if (table.size > 0) {
+              void this.writeRatesCache(parsed.fetchedAtMs, src, table);
+            }
+          }
+          if (table && table.size > 0) {
             staleTable = table;
             staleFetchedAt = parsed.fetchedAtMs;
             staleSource = src;
@@ -594,7 +728,7 @@ export class CostEstimatorService {
         this.ratesSource = "litellm";
         this.ratesFetchedAtMs = nowMs;
         this.lastRateFetchFailureMs = null;
-        await this.writeRatesCache(nowMs, "litellm", litellmDoc);
+        await this.writeRatesCache(nowMs, "litellm", table);
         return table;
       }
     }
@@ -608,7 +742,7 @@ export class CostEstimatorService {
         this.ratesSource = "openrouter";
         this.ratesFetchedAtMs = nowMs;
         this.lastRateFetchFailureMs = null;
-        await this.writeRatesCache(nowMs, "openrouter", openRouterDoc);
+        await this.writeRatesCache(nowMs, "openrouter", table);
         return table;
       }
     }

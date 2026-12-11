@@ -283,6 +283,10 @@ function resolveAaApiKey(settings: AdvisorSettingsValues): string {
   return (settings.aaApiKey || process.env.ARTIFICIAL_ANALYSIS_API_KEY || "").trim();
 }
 
+const round1 = (v: number) => Math.round(v * 10) / 10;
+const round2 = (v: number) => Math.round(v * 100) / 100;
+const round4 = (v: number) => Math.round(v * 10_000) / 10_000;
+
 function parseWindow(
   win: UsageWindowRaw | undefined,
   nowMs: number,
@@ -314,13 +318,13 @@ function parseWindow(
   return {
     id: win.id,
     label: win.label || win.id,
-    usedPct: Number(usedPct.toFixed(1)),
-    remainingPct: Number(remainingPct.toFixed(1)),
+    usedPct,
+    remainingPct,
     resetsAt: win.resetsAt || null,
-    remainingHours: rawRemainingHours != null ? Number(rawRemainingHours.toFixed(2)) : null,
-    windowHours: Number(windowHours.toFixed(1)),
-    pace: pace != null ? Number(pace.toFixed(2)) : null,
-    requiredPctPerHr: requiredPctPerHr != null ? Number(requiredPctPerHr.toFixed(2)) : null,
+    remainingHours: rawRemainingHours != null ? round2(rawRemainingHours) : null,
+    windowHours: round1(windowHours),
+    pace: pace != null ? round2(pace) : null,
+    requiredPctPerHr: requiredPctPerHr != null ? round2(requiredPctPerHr) : null,
   };
 }
 
@@ -372,13 +376,13 @@ function computeRatePctPerMin(
 
   const dtMin = (latest.ts - base.ts) / 60_000;
   if (dtMin < 0.75) {
-    return { rate: null, windowMinutes: Number(dtMin.toFixed(1)), sampleCount: sameCycle.length };
+    return { rate: null, windowMinutes: round1(dtMin), sampleCount: sameCycle.length };
   }
   const delta = latestVal - (base[field] ?? latestVal);
   const rate = delta > 0 ? delta / dtMin : 0;
   return {
-    rate: Number(rate.toFixed(4)),
-    windowMinutes: Number(dtMin.toFixed(1)),
+    rate: round4(rate),
+    windowMinutes: round1(dtMin),
     sampleCount: sameCycle.length,
   };
 }
@@ -455,20 +459,50 @@ function usedOf(w: UsageWindowRaw): number {
 
 /** The first pattern that matches wins; among its matches, the most-used window binds. */
 function pickWindow(windows: UsageWindowRaw[], patterns: string[]): UsageWindowRaw | undefined {
-  for (const pattern of patterns) {
-    const hits = windows.filter((w) => matchesWindowId(w.id, pattern));
-    if (hits.length) return hits.reduce((a, b) => (usedOf(b) > usedOf(a) ? b : a));
+  for (let p = 0; p < patterns.length; p++) {
+    const pattern = patterns[p]!;
+    let best: UsageWindowRaw | undefined;
+    let bestUsed = -Infinity;
+    for (let i = 0; i < windows.length; i++) {
+      const w = windows[i]!;
+      if (matchesWindowId(w.id, pattern)) {
+        const u = usedOf(w);
+        if (best === undefined || u > bestUsed) {
+          best = w;
+          bestUsed = u;
+        }
+      }
+    }
+    if (best !== undefined) return best;
   }
   return undefined;
 }
 
 /** The pool's report: the first available one among its source ids, else the first found. */
-function findPoolEntry(reports: UsageReportEntry[], cfg: CatalogPool): UsageReportEntry | undefined {
-  const ids = [cfg.sourceId, ...(cfg.sourceIds ?? [])];
-  const matches = ids.flatMap((id) => reports.filter((r) => r.sourceId === id));
-  return (
-    matches.find((r) => r.defaultEnabled !== false && r.report?.status === "available") ?? matches[0]
-  );
+function findPoolEntry(
+  reportsBySource: Map<string, UsageReportEntry[]>,
+  cfg: CatalogPool
+): UsageReportEntry | undefined {
+  let first: UsageReportEntry | undefined;
+  const checkId = (id: string): UsageReportEntry | undefined => {
+    const list = reportsBySource.get(id);
+    if (!list) return undefined;
+    for (let i = 0; i < list.length; i++) {
+      const r = list[i]!;
+      if (first === undefined) first = r;
+      if (r.defaultEnabled !== false && r.report?.status === "available") return r;
+    }
+    return undefined;
+  };
+  const primary = checkId(cfg.sourceId);
+  if (primary) return primary;
+  if (cfg.sourceIds) {
+    for (let i = 0; i < cfg.sourceIds.length; i++) {
+      const hit = checkId(cfg.sourceIds[i]!);
+      if (hit) return hit;
+    }
+  }
+  return first;
 }
 
 interface ModelLimit {
@@ -611,9 +645,9 @@ function scoreModelForTask(
     efficiency: model.efficiency,
     quotaCost: model.quotaCost,
     recommendedThinking,
-    fitScore: Number(fitScore.toFixed(1)),
-    urgencyBonus: Number(effectiveUrgency.toFixed(2)),
-    totalScore: Number(totalScore.toFixed(1)),
+    fitScore: round1(fitScore),
+    urgencyBonus: round2(effectiveUrgency),
+    totalScore: round1(totalScore),
     notes: `${peakNote}${modelLimit ? `${modelLimit.note}. ` : ""}${model.notes}`,
   };
 }
@@ -628,8 +662,15 @@ export class QuotaAdvisorService {
   private readonly fallbackCatalogPaths: string[];
   private readonly bankedResets: BankedResetManager;
   private latest: QuotaAdvisorSnapshot | null = null;
+  private latestLastPolledAtMs = 0;
   private latestAccountKey: string | null = null;
   private latestNextDeadlineMs: number | null = null;
+  private catalogCache: {
+    filePath: string | null;
+    mtimeMs: number;
+    size: number;
+    catalog: ModelCatalog;
+  } | null = null;
   private latestInputs: {
     accountKey: string;
     reports: UsageReportEntry[];
@@ -658,19 +699,80 @@ export class QuotaAdvisorService {
     });
   }
 
+  private async rebuildIfReusable(): Promise<QuotaAdvisorSnapshot | null> {
+    const nowMs = Date.now();
+    const accountKey = this.bankedResets.getAccountIdentityKey();
+    if (!this.latestInputs || this.latestInputs.accountKey !== accountKey || !this.isLatestReusable(nowMs, accountKey)) {
+      return null;
+    }
+    const seq = ++this.pollSeq;
+    const preservedPollMs = this.latestLastPolledAtMs;
+    try {
+      const [bankedByPool, settings] = await Promise.all([
+        this.bankedResets.getByPool(false, nowMs),
+        this.readSettings(),
+      ]);
+      const postMs = Date.now();
+      const currentAccountKey = this.bankedResets.getAccountIdentityKey();
+      if (
+        currentAccountKey !== accountKey ||
+        !this.latestInputs ||
+        this.latestInputs.accountKey !== currentAccountKey ||
+        !this.isLatestReusable(postMs, currentAccountKey)
+      ) {
+        return null;
+      }
+      const hasAaKey = Boolean(resolveAaApiKey(settings));
+      const peakAware = settings.peakAware ?? true;
+      const cacheStickThresholdK = settings.cacheStickThresholdK ?? 50;
+      const { snapshot, nextDeadlineMs } = this.buildSnapshot(
+        this.loadCatalog(),
+        this.latestInputs.reports,
+        bankedByPool,
+        hasAaKey,
+        postMs,
+        null,
+        false,
+        peakAware,
+        cacheStickThresholdK,
+        preservedPollMs
+      );
+      if (seq >= this.pollSeq) {
+        this.latest = snapshot;
+        this.latestLastPolledAtMs = preservedPollMs;
+        this.latestAccountKey = currentAccountKey;
+        this.latestNextDeadlineMs = nextDeadlineMs;
+        this.latestInputs = {
+          accountKey: currentAccountKey,
+          reports: this.latestInputs.reports,
+          bankedByPool,
+          hasAaKey,
+          peakAware,
+          cacheStickThresholdK,
+        };
+        for (const listener of this.listeners) {
+          listener(snapshot);
+        }
+      }
+      return snapshot;
+    } catch {
+      return null;
+    }
+  }
+
   async addBankedReset(input: AddBankedResetInput): Promise<QuotaAdvisorSnapshot> {
     this.bankedResets.addManual(input);
-    return this.poll(false);
+    return (await this.rebuildIfReusable()) ?? this.poll(false);
   }
 
   async consumeBankedReset(id: string, amount = 1): Promise<QuotaAdvisorSnapshot> {
     this.bankedResets.consumeManual(id, amount);
-    return this.poll(false);
+    return (await this.rebuildIfReusable()) ?? this.poll(false);
   }
 
   async deleteBankedReset(id: string): Promise<QuotaAdvisorSnapshot> {
     this.bankedResets.deleteManual(id);
-    return this.poll(false);
+    return (await this.rebuildIfReusable()) ?? this.poll(false);
   }
 
   /** Burn-rate samples, so a host whose worker restarts can keep its 15-minute history. */
@@ -691,11 +793,36 @@ export class QuotaAdvisorService {
   }
 
   private loadCatalog(): ModelCatalog {
-    for (const p of [skillCatalogPath(), this.dataCatalogPath, ...this.fallbackCatalogPaths]) {
+    const candidates = [skillCatalogPath(), this.dataCatalogPath, ...this.fallbackCatalogPaths];
+    for (let i = 0; i < candidates.length; i++) {
+      const p = candidates[i]!;
+      let st: fs.Stats;
+      try {
+        st = fs.statSync(p);
+      } catch {
+        continue;
+      }
+      if (
+        this.catalogCache &&
+        this.catalogCache.filePath === p &&
+        this.catalogCache.mtimeMs === st.mtimeMs &&
+        this.catalogCache.size === st.size
+      ) {
+        return this.catalogCache.catalog;
+      }
       const synced = tryReadValidatedCatalog(p);
-      if (synced) return mergeWithBundled(synced, this.bundled);
+      if (synced) {
+        const merged = mergeWithBundled(synced, this.bundled);
+        this.catalogCache = { filePath: p, mtimeMs: st.mtimeMs, size: st.size, catalog: merged };
+        return merged;
+      }
     }
-    return structuredClone(this.bundled);
+    if (this.catalogCache && this.catalogCache.filePath === null) {
+      return this.catalogCache.catalog;
+    }
+    const fallback = structuredClone(this.bundled);
+    this.catalogCache = { filePath: null, mtimeMs: 0, size: 0, catalog: fallback };
+    return fallback;
   }
 
   private catalogWritePath(): string {
@@ -726,7 +853,7 @@ export class QuotaAdvisorService {
   private isLatestReusable(nowMs: number, accountKey = this.bankedResets.getAccountIdentityKey()): boolean {
     if (!this.latest || this.latest.error) return false;
     if (this.latestAccountKey !== accountKey) return false;
-    if (nowMs - Date.parse(this.latest.lastPolledAt) >= 20_000) return false;
+    if (nowMs - this.latestLastPolledAtMs >= 20_000) return false;
     if (this.latestNextDeadlineMs != null && nowMs >= this.latestNextDeadlineMs) return false;
     return true;
   }
@@ -751,6 +878,7 @@ export class QuotaAdvisorService {
   }
 
   async notifySettingsChanged(): Promise<void> {
+    if (await this.rebuildIfReusable()) return;
     await this.poll(false).catch(() => {});
   }
 
@@ -767,7 +895,7 @@ export class QuotaAdvisorService {
     const settings = await this.readSettings();
     const apiKey = resolveAaApiKey(settings);
     const recalibrate = recalibrateOverride ?? settings.recalibrateOnSync;
-    const catalog = this.loadCatalog();
+    const catalog = structuredClone(this.loadCatalog());
 
     if (!apiKey) {
       return {
@@ -953,9 +1081,11 @@ export class QuotaAdvisorService {
     error: string | null,
     recordSamples: boolean,
     peakAware = true,
-    cacheStickThresholdK = 50
+    cacheStickThresholdK = 50,
+    lastPolledAtMs = nowMs
   ): { snapshot: QuotaAdvisorSnapshot; nextDeadlineMs: number | null } {
     const nowIso = new Date(nowMs).toISOString();
+    const lastPolledIso = lastPolledAtMs === nowMs ? nowIso : new Date(lastPolledAtMs).toISOString();
     let nextDeadlineMs: number | null = null;
     const noteDeadline = (iso: string | null | undefined) => {
       if (!iso) return;
@@ -964,6 +1094,18 @@ export class QuotaAdvisorService {
         nextDeadlineMs = nextDeadlineMs == null ? ms : Math.min(nextDeadlineMs, ms);
       }
     };
+
+    const reportsBySource = new Map<string, UsageReportEntry[]>();
+    for (let i = 0; i < reports.length; i++) {
+      const r = reports[i]!;
+      let list = reportsBySource.get(r.sourceId);
+      if (!list) {
+        list = [r];
+        reportsBySource.set(r.sourceId, list);
+      } else {
+        list.push(r);
+      }
+    }
 
     const rawWindowsByPool = new Map<string, UsageWindowRaw[]>();
     const extraUsageEnabledByPool = new Map<string, boolean>();
@@ -983,7 +1125,7 @@ export class QuotaAdvisorService {
               : e.remainingHours,
           };
         });
-      const entry = findPoolEntry(reports, cfg);
+      const entry = findPoolEntry(reportsBySource, cfg);
       if (!entry || entry.defaultEnabled === false || entry.report?.status !== "available") {
         const { advice } = computeResetAdvice(poolBanked, null, null, null, nowMs);
         return {
@@ -1170,7 +1312,7 @@ export class QuotaAdvisorService {
         paseoProvider: cfg.paseoProvider,
         tracked: true,
         mode,
-        urgencyBonus: Number((urgencyBonus + shortActiveBonus).toFixed(2)),
+        urgencyBonus: round2(urgencyBonus + shortActiveBonus),
         shortCaution,
         reason,
         weekly,
@@ -1229,7 +1371,7 @@ export class QuotaAdvisorService {
     return {
       snapshot: {
         generatedAt: nowIso,
-        lastPolledAt: nowIso,
+        lastPolledAt: lastPolledIso,
         pollIntervalMs: POLL_INTERVAL_MS,
         catalogUpdatedAt: catalog.updatedAt,
         hasAaKey,
@@ -1286,6 +1428,7 @@ export class QuotaAdvisorService {
       }
       if (seq >= this.pollSeq) {
         this.latest = snapshot;
+        this.latestLastPolledAtMs = nowMs;
         this.latestAccountKey = currentAccountKey;
         this.latestNextDeadlineMs = nextDeadlineMs;
         this.latestInputs = {
@@ -1352,6 +1495,7 @@ export class QuotaAdvisorService {
             };
       if (seq >= this.pollSeq) {
         this.latest = fallback;
+        this.latestLastPolledAtMs = errMs;
         this.latestAccountKey = currentAccountKey;
         for (const listener of this.listeners) {
           listener(fallback);
