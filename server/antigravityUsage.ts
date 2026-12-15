@@ -109,12 +109,15 @@ export async function discoverAntigravity(): Promise<UsageAccount[]> {
   return [{ key: "default", harness: "antigravity", provider: "antigravity", input: { account: "default" } }];
 }
 
-export async function fetchAntigravityUsage(_input: AntigravityUsageInput): Promise<UsageReport> {
+export async function fetchAntigravityUsage(
+  _input: AntigravityUsageInput,
+  options?: { forceRefresh?: boolean; signal?: AbortSignal }
+): Promise<UsageReport> {
   if (!findOnPath("agy")) {
     return unavailable({ kind: "no_quota", detail: "Antigravity CLI (`agy`) is not installed" });
   }
   const now = Date.now();
-  if (cachedReport && now - cachedReport.at < CACHE_TTL_MS) {
+  if (!options?.forceRefresh && cachedReport && now - cachedReport.at < CACHE_TTL_MS) {
     return cachedReport.report;
   }
 
@@ -122,6 +125,7 @@ export async function fetchAntigravityUsage(_input: AntigravityUsageInput): Prom
     encoding: "utf8",
     timeout: CLI_TIMEOUT_MS,
     maxBuffer: 2 * 1024 * 1024,
+    signal: options?.signal,
   });
 
   const windows = parseAgyUsageOutput(stdout);
