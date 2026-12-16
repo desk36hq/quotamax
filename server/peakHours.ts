@@ -19,20 +19,73 @@ function parseHhMm(raw: string): number | null {
   return h * 60 + min;
 }
 
-function isPeakAtUtc(utcDay: number, minuteOfDay: number, windows: readonly PeakWindowRule[]): boolean {
-  for (const w of windows) {
+interface CompiledWindow {
+  dayMask: number;
+  start: number;
+  end: number;
+  wraps: boolean;
+}
+
+interface CompiledSchedule {
+  windows: CompiledWindow[];
+  sortedBounds: number[];
+  multStr: string;
+  lastNextMs: number | null;
+  lastNextIso: string | null;
+  lastMinuteBucket: number;
+  lastThreshK: number;
+  lastResult: PoolPeakState | null;
+}
+
+const compiledCache = new WeakMap<PeakSchedule, CompiledSchedule>();
+
+function compileSchedule(schedule: PeakSchedule): CompiledSchedule {
+  const cached = compiledCache.get(schedule);
+  if (cached) return cached;
+
+  const windows: CompiledWindow[] = [];
+  const boundarySet = new Set<number>();
+  for (let i = 0; i < schedule.windows.length; i++) {
+    const w = schedule.windows[i]!;
     const start = parseHhMm(w.startUtc);
     const end = parseHhMm(w.endUtc);
+    if (start != null) boundarySet.add(start % 1440);
+    if (end != null) boundarySet.add(end % 1440);
     if (start == null || end == null || start === end) continue;
-    if (start < end) {
-      if (w.days.includes(utcDay) && minuteOfDay >= start && minuteOfDay < end) {
+    let dayMask = 0;
+    for (let j = 0; j < w.days.length; j++) {
+      dayMask |= 1 << w.days[j]!;
+    }
+    windows.push({ dayMask, start, end, wraps: start > end });
+  }
+  const sortedBounds = [...boundarySet].sort((a, b) => a - b);
+  const compiled: CompiledSchedule = {
+    windows,
+    sortedBounds,
+    multStr: formatMultiplier(schedule.peakMultiplier),
+    lastNextMs: null,
+    lastNextIso: null,
+    lastMinuteBucket: -1,
+    lastThreshK: -1,
+    lastResult: null,
+  };
+  compiledCache.set(schedule, compiled);
+  return compiled;
+}
+
+function isPeakAtUtc(utcDay: number, minuteOfDay: number, windows: readonly CompiledWindow[]): boolean {
+  const dayBit = 1 << utcDay;
+  const prevBit = 1 << ((utcDay + 6) % 7);
+  for (let i = 0; i < windows.length; i++) {
+    const w = windows[i]!;
+    if (!w.wraps) {
+      if ((w.dayMask & dayBit) !== 0 && minuteOfDay >= w.start && minuteOfDay < w.end) {
         return true;
       }
     } else {
       // Overnight wrap (e.g. 22:00 -> 02:00)
-      if (w.days.includes(utcDay) && minuteOfDay >= start) return true;
-      const prevDay = (utcDay + 6) % 7;
-      if (w.days.includes(prevDay) && minuteOfDay < end) return true;
+      if ((w.dayMask & dayBit) !== 0 && minuteOfDay >= w.start) return true;
+      if ((w.dayMask & prevBit) !== 0 && minuteOfDay < w.end) return true;
     }
   }
   return false;
@@ -80,35 +133,23 @@ export function stickBreakevenTurns(
  * scanning candidate boundary points across the next 8 UTC days.
  */
 function findNextTransitionMs(
-  schedule: PeakSchedule,
+  compiled: CompiledSchedule,
   nowMs: number,
+  nowUtcDay: number,
+  dayStartUtcMs: number,
   currentlyPeak: boolean
 ): number | null {
-  const boundaryMinutes = new Set<number>();
-  for (const w of schedule.windows) {
-    const start = parseHhMm(w.startUtc);
-    const end = parseHhMm(w.endUtc);
-    if (start != null) boundaryMinutes.add(start % 1440);
-    if (end != null) boundaryMinutes.add(end % 1440);
-  }
-  if (boundaryMinutes.size === 0) return null;
-  const sortedBounds = [...boundaryMinutes].sort((a, b) => a - b);
-
-  const nowDate = new Date(nowMs);
-  const dayStartUtcMs = Date.UTC(
-    nowDate.getUTCFullYear(),
-    nowDate.getUTCMonth(),
-    nowDate.getUTCDate()
-  );
+  const { sortedBounds, windows } = compiled;
+  if (sortedBounds.length === 0) return null;
 
   for (let dayOffset = 0; dayOffset <= 8; dayOffset++) {
     const baseMs = dayStartUtcMs + dayOffset * DAY_MS;
-    const utcDay = new Date(baseMs).getUTCDay();
-    for (const min of sortedBounds) {
+    const utcDay = (nowUtcDay + dayOffset) % 7;
+    for (let i = 0; i < sortedBounds.length; i++) {
+      const min = sortedBounds[i]!;
       const candidateMs = baseMs + min * MIN_MS;
       if (candidateMs <= nowMs) continue;
-      const peakAtCandidate = isPeakAtUtc(utcDay, min, schedule.windows);
-      if (peakAtCandidate !== currentlyPeak) {
+      if (isPeakAtUtc(utcDay, min, windows) !== currentlyPeak) {
         return candidateMs;
       }
     }
@@ -128,21 +169,50 @@ export function evaluatePeakSchedule(
     return null;
   }
 
-  const d = new Date(nowMs);
-  const utcDay = d.getUTCDay();
-  const minuteOfDay = d.getUTCHours() * 60 + d.getUTCMinutes();
-  const inPeak = isPeakAtUtc(utcDay, minuteOfDay, schedule.windows);
-  const nextMs = findNextTransitionMs(schedule, nowMs, inPeak);
-  const minutesToTransition = nextMs != null ? Math.max(1, Math.ceil((nextMs - nowMs) / MIN_MS)) : null;
-  const nextTransitionAt = nextMs != null ? new Date(nextMs).toISOString() : null;
-  const multStr = formatMultiplier(schedule.peakMultiplier);
-  const durStr = minutesToTransition != null ? formatMinutes(minutesToTransition) : "";
+  const compiled = compileSchedule(schedule);
   const threshK = Math.max(10, Math.min(300, Math.round(cacheStickThresholdK)));
+  const minuteBucket = Math.floor(nowMs / MIN_MS);
+  if (
+    compiled.lastResult !== null &&
+    compiled.lastMinuteBucket === minuteBucket &&
+    compiled.lastThreshK === threshK
+  ) {
+    // Only reuse if we haven't crossed exact second boundary of nextMs
+    if (compiled.lastNextMs === null || nowMs < compiled.lastNextMs) {
+      const remMins =
+        compiled.lastNextMs !== null ? Math.max(1, Math.ceil((compiled.lastNextMs - nowMs) / MIN_MS)) : null;
+      if (remMins === compiled.lastResult.minutesToTransition) {
+        return compiled.lastResult;
+      }
+    }
+  }
+
+  const dayIndex = Math.floor(nowMs / DAY_MS);
+  const dayStartUtcMs = dayIndex * DAY_MS;
+  // 1970-01-01 was Thursday (UTC day 4)
+  const utcDay = ((dayIndex + 4) % 7 + 7) % 7;
+  const minuteOfDay = Math.floor((nowMs - dayStartUtcMs) / MIN_MS);
+  const inPeak = isPeakAtUtc(utcDay, minuteOfDay, compiled.windows);
+  const nextMs = findNextTransitionMs(compiled, nowMs, utcDay, dayStartUtcMs, inPeak);
+  const minutesToTransition = nextMs != null ? Math.max(1, Math.ceil((nextMs - nowMs) / MIN_MS)) : null;
+  let nextTransitionAt: string | null = null;
+  if (nextMs != null) {
+    if (compiled.lastNextMs === nextMs && compiled.lastNextIso !== null) {
+      nextTransitionAt = compiled.lastNextIso;
+    } else {
+      nextTransitionAt = new Date(nextMs).toISOString();
+      compiled.lastNextMs = nextMs;
+      compiled.lastNextIso = nextTransitionAt;
+    }
+  }
+  const multStr = compiled.multStr;
+  const durStr = minutesToTransition != null ? formatMinutes(minutesToTransition) : "";
   const breakeven = Math.ceil(stickBreakevenTurns(threshK * 1_000, schedule.peakMultiplier));
 
+  let result: PoolPeakState;
   if (inPeak) {
     const endingSoon = minutesToTransition != null && minutesToTransition <= SOON_THRESHOLD_MIN;
-    return {
+    result = {
       status: endingSoon ? "off_peak_soon" : "peak",
       multiplier: schedule.peakMultiplier,
       peakMultiplier: schedule.peakMultiplier,
@@ -155,20 +225,24 @@ export function evaluatePeakSchedule(
         ? `Peak (${multStr}) ends in ${durStr} — defer heavy new runs until off-peak; stick if wrapping up a warm cached session`
         : `Peak (${multStr}) active${durStr ? ` for ${durStr}` : ""} — start new tasks off-peak; stick on active sessions with >${threshK}k cached context (cold-start takes ~${breakeven}+ turns to break even)`,
     };
+  } else {
+    const startingSoon = minutesToTransition != null && minutesToTransition <= SOON_THRESHOLD_MIN;
+    result = {
+      status: startingSoon ? "peak_soon" : "off_peak",
+      multiplier: 1.0,
+      peakMultiplier: schedule.peakMultiplier,
+      nextTransitionAt,
+      minutesToTransition,
+      badgeLabel: startingSoon
+        ? `PEAK ${multStr} IN ${durStr}`
+        : `OFF-PEAK · ${multStr} stretch`,
+      guidance: startingSoon
+        ? `Peak (${multStr}) starts in ${durStr} — start new long tasks on an off-peak pool; warm >${threshK}k cached sessions can finish across the boundary`
+        : `Off-peak active (${multStr} quota stretch${durStr ? ` · next peak in ${durStr}` : ""})`,
+    };
   }
-
-  const startingSoon = minutesToTransition != null && minutesToTransition <= SOON_THRESHOLD_MIN;
-  return {
-    status: startingSoon ? "peak_soon" : "off_peak",
-    multiplier: 1.0,
-    peakMultiplier: schedule.peakMultiplier,
-    nextTransitionAt,
-    minutesToTransition,
-    badgeLabel: startingSoon
-      ? `PEAK ${multStr} IN ${durStr}`
-      : `OFF-PEAK · ${multStr} stretch`,
-    guidance: startingSoon
-      ? `Peak (${multStr}) starts in ${durStr} — start new long tasks on an off-peak pool; warm >${threshK}k cached sessions can finish across the boundary`
-      : `Off-peak active (${multStr} quota stretch${durStr ? ` · next peak in ${durStr}` : ""})`,
-  };
+  compiled.lastMinuteBucket = minuteBucket;
+  compiled.lastThreshK = threshK;
+  compiled.lastResult = result;
+  return result;
 }

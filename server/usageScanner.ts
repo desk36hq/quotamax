@@ -13,9 +13,19 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
 import type { DatabaseSync as NodeDatabaseSync } from "node:sqlite";
 import type { UsageSpeed, UsageTokenTotals } from "./usagePricing";
+
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
+const CLAUDE_NEEDLES = [Buffer.from('"usage"')];
+const CODEX_NEEDLES = [
+  Buffer.from('"token_count"'),
+  Buffer.from('"token_usage_record"'),
+  Buffer.from('"turn_context"'),
+  Buffer.from('"thread_settings_applied"'),
+  Buffer.from('"session_meta"'),
+];
+const PI_NEEDLES = [Buffer.from('"usage"'), Buffer.from('"session"')];
 
 type DatabaseSyncCtor = typeof NodeDatabaseSync;
 let sqliteCtorPromise: Promise<DatabaseSyncCtor | null> | null = null;
@@ -302,9 +312,70 @@ function rebaseCodexUsage(state: CodexScanState, cumulative: CodexTokenUsage, ti
   if (cumulative.input_tokens + cumulative.output_tokens === 0) delete state.sequenceStartSignature;
 }
 
+function codexUsageSig(u: CodexTokenUsage): string {
+  return `${u.input_tokens}|${u.cached_input_tokens}|${u.cache_write_input_tokens}|${u.output_tokens}|${u.reasoning_output_tokens}|${u.total_tokens}`;
+}
+
+function sameCodexUsage(a: CodexTokenUsage, b: CodexTokenUsage): boolean {
+  return (
+    a.input_tokens === b.input_tokens &&
+    a.cached_input_tokens === b.cached_input_tokens &&
+    a.cache_write_input_tokens === b.cache_write_input_tokens &&
+    a.output_tokens === b.output_tokens &&
+    a.reasoning_output_tokens === b.reasoning_output_tokens &&
+    a.total_tokens === b.total_tokens
+  );
+}
+
+function makeValidatedCodexUsage(
+  input: number,
+  cached: number,
+  cacheWrite: number,
+  output: number,
+  reasoning: number,
+  total: number
+): CodexTokenUsage | null {
+  if (
+    input < 0 ||
+    cached < 0 ||
+    cacheWrite < 0 ||
+    output < 0 ||
+    reasoning < 0 ||
+    total < 0 ||
+    cached + cacheWrite > input ||
+    reasoning > output ||
+    total < input + output
+  ) {
+    return null;
+  }
+  return {
+    input_tokens: input,
+    cached_input_tokens: cached,
+    cache_write_input_tokens: cacheWrite,
+    output_tokens: output,
+    reasoning_output_tokens: reasoning,
+    total_tokens: total,
+  };
+}
+
 function advanceCodexUsage(previous: CodexTokenUsage | null, last: CodexTokenUsage): CodexTokenUsage | null {
-  return readCodexTokenUsage(
-    Object.fromEntries(CODEX_USAGE_FIELDS.map((key) => [key, (previous?.[key] ?? 0) + last[key]]))
+  if (previous === null) {
+    return makeValidatedCodexUsage(
+      last.input_tokens,
+      last.cached_input_tokens,
+      last.cache_write_input_tokens,
+      last.output_tokens,
+      last.reasoning_output_tokens,
+      last.total_tokens
+    );
+  }
+  return makeValidatedCodexUsage(
+    previous.input_tokens + last.input_tokens,
+    previous.cached_input_tokens + last.cached_input_tokens,
+    previous.cache_write_input_tokens + last.cache_write_input_tokens,
+    previous.output_tokens + last.output_tokens,
+    previous.reasoning_output_tokens + last.reasoning_output_tokens,
+    previous.total_tokens + last.total_tokens
   );
 }
 
@@ -314,21 +385,43 @@ function unreportedRequests(
   last: CodexTokenUsage,
   pending: readonly CodexPendingRequest[] | undefined
 ): CodexPendingRequest[] | null {
+  if (previous === null || pending === undefined || pending.length === 0) {
+    return null;
+  }
+  let sumIn = 0;
+  let sumCached = 0;
+  let sumWrite = 0;
+  let sumOut = 0;
+  let sumReason = 0;
+  let sumTotal = 0;
+  for (let i = 0; i < pending.length; i++) {
+    const u = pending[i]!.usage;
+    sumIn += u.input_tokens;
+    sumCached += u.cached_input_tokens;
+    sumWrite += u.cache_write_input_tokens;
+    sumOut += u.output_tokens;
+    sumReason += u.reasoning_output_tokens;
+    sumTotal += u.total_tokens;
+  }
   if (
-    previous === null ||
-    pending === undefined ||
-    pending.length === 0 ||
-    CODEX_USAGE_FIELDS.some(
-      (key) =>
-        cumulative[key] - previous[key] !==
-        pending.reduce((sum, req) => sum + req.usage[key], 0)
-    )
+    cumulative.input_tokens - previous.input_tokens !== sumIn ||
+    cumulative.cached_input_tokens - previous.cached_input_tokens !== sumCached ||
+    cumulative.cache_write_input_tokens - previous.cache_write_input_tokens !== sumWrite ||
+    cumulative.output_tokens - previous.output_tokens !== sumOut ||
+    cumulative.reasoning_output_tokens - previous.reasoning_output_tokens !== sumReason ||
+    cumulative.total_tokens - previous.total_tokens !== sumTotal
   ) {
     return null;
   }
   const final = pending[pending.length - 1]!;
-  const remainder = readCodexTokenUsage(
-    Object.fromEntries(CODEX_USAGE_FIELDS.map((key) => [key, final.usage[key] - last[key]]))
+  const fu = final.usage;
+  const remainder = makeValidatedCodexUsage(
+    fu.input_tokens - last.input_tokens,
+    fu.cached_input_tokens - last.cached_input_tokens,
+    fu.cache_write_input_tokens - last.cache_write_input_tokens,
+    fu.output_tokens - last.output_tokens,
+    fu.reasoning_output_tokens - last.reasoning_output_tokens,
+    fu.total_tokens - last.total_tokens
   );
   if (remainder === null) return null;
   return [...pending.slice(0, -1), { ...final, usage: remainder }].filter(
@@ -469,7 +562,7 @@ export function parseCodexLine(line: string, state: CodexScanState): readonly Us
   const cumulative = hasCumulative ? readCodexTokenUsage(rawCumulative) : null;
 
   if (isForkCopy(state, timestampMs)) {
-    const signature = last === null ? null : JSON.stringify(last);
+    const signature = last === null ? null : codexUsageSig(last);
     if (cumulative !== null) rebaseCodexUsage(state, cumulative, timestampMs);
     else if (!hasCumulative && last !== null && signature !== state.lastUsageSignature) {
       state.lastCumulativeUsage = advanceCodexUsage(state.lastCumulativeUsage, last);
@@ -494,35 +587,47 @@ export function parseCodexLine(line: string, state: CodexScanState): readonly Us
     state.lastUsageSignature = null;
     return [];
   }
-  if (
-    cumulative !== null &&
-    previous !== null &&
-    CODEX_USAGE_FIELDS.every((key) => cumulative[key] === previous[key])
-  ) {
+  if (cumulative !== null && previous !== null && sameCodexUsage(cumulative, previous)) {
     return [];
   }
   if (last.total_tokens !== last.input_tokens + last.output_tokens) return [];
 
-  const signature = JSON.stringify(last);
+  const signature = codexUsageSig(last);
   let unreported: readonly CodexPendingRequest[] = [];
   if (cumulative !== null) {
-    const restarted = CODEX_USAGE_FIELDS.every((key) => cumulative[key] === last[key]);
-    const sequenceStart = JSON.stringify([timestampMs, last]);
+    const restarted = sameCodexUsage(cumulative, last);
+    const sequenceStart = `${timestampMs}:${signature}`;
     if (restarted && sequenceStart === state.sequenceStartSignature) {
       state.lastCumulativeUsage = previous;
       if (latestCumulativeAtMs === undefined) delete state.latestCumulativeAtMs;
       return [];
     }
     const lowered =
-      previous !== null && CODEX_USAGE_FIELDS.some((key) => cumulative[key] < previous[key]);
+      previous !== null &&
+      (cumulative.input_tokens < previous.input_tokens ||
+        cumulative.cached_input_tokens < previous.cached_input_tokens ||
+        cumulative.cache_write_input_tokens < previous.cache_write_input_tokens ||
+        cumulative.output_tokens < previous.output_tokens ||
+        cumulative.reasoning_output_tokens < previous.reasoning_output_tokens ||
+        cumulative.total_tokens < previous.total_tokens);
     const rewound =
       lowered && latestCumulativeAtMs !== undefined && timestampMs > latestCumulativeAtMs;
     const reconciled =
       previous === null || rewound
-        ? readCodexTokenUsage(
-            Object.fromEntries(CODEX_USAGE_FIELDS.map((key) => [key, cumulative[key] - last[key]]))
+        ? makeValidatedCodexUsage(
+            cumulative.input_tokens - last.input_tokens,
+            cumulative.cached_input_tokens - last.cached_input_tokens,
+            cumulative.cache_write_input_tokens - last.cache_write_input_tokens,
+            cumulative.output_tokens - last.output_tokens,
+            cumulative.reasoning_output_tokens - last.reasoning_output_tokens,
+            cumulative.total_tokens - last.total_tokens
           ) !== null
-        : CODEX_USAGE_FIELDS.every((key) => cumulative[key] - previous[key] === last[key]);
+        : cumulative.input_tokens - previous.input_tokens === last.input_tokens &&
+          cumulative.cached_input_tokens - previous.cached_input_tokens === last.cached_input_tokens &&
+          cumulative.cache_write_input_tokens - previous.cache_write_input_tokens === last.cache_write_input_tokens &&
+          cumulative.output_tokens - previous.output_tokens === last.output_tokens &&
+          cumulative.reasoning_output_tokens - previous.reasoning_output_tokens === last.reasoning_output_tokens &&
+          cumulative.total_tokens - previous.total_tokens === last.total_tokens;
     if (!restarted && !reconciled) {
       const bridged = unreportedRequests(previous, cumulative, last, pending);
       if (bridged === null) {
@@ -656,12 +761,47 @@ export function parsePiLine(line: string, state: PiScanState): readonly UsageRec
 type FieldValue = number | bigint | Uint8Array;
 type Fields = Map<number, FieldValue[]>;
 
-function decodeProtobufFields(bytes: Uint8Array): Fields {
+function decodeProtobufFields(bytes: Uint8Array, wantedMask = 0x7fffffff): Fields {
   let offset = 0;
+  const len = bytes.length;
   const result: Fields = new Map();
   const varint = (): number | bigint => {
-    let value = 0n;
-    for (let shift = 0n; shift < 70n; shift += 7n) {
+    // Fast path for 1-byte varints (most tags and small ints)
+    if (offset >= len) throw new Error("Invalid protobuf varint");
+    let b = bytes[offset++]!;
+    if (b < 128) return b;
+
+    // Fast path for 2..7 byte varints (up to 49 bits, exact in IEEE-754 double)
+    let low = b & 127;
+    if (offset >= len) throw new Error("Invalid protobuf varint");
+    b = bytes[offset++]!;
+    low |= (b & 127) << 7;
+    if (b < 128) return low;
+
+    if (offset >= len) throw new Error("Invalid protobuf varint");
+    b = bytes[offset++]!;
+    low |= (b & 127) << 14;
+    if (b < 128) return low;
+
+    if (offset >= len) throw new Error("Invalid protobuf varint");
+    b = bytes[offset++]!;
+    low |= (b & 127) << 21;
+    if (b < 128) return low;
+
+    // 5+ bytes: accumulate with multiplication up to 7 bytes (49 bits), else BigInt
+    let numVal = low;
+    let mult = 268435456; // 2^28
+    for (let i = 4; i < 7; i++) {
+      if (offset >= len) throw new Error("Invalid protobuf varint");
+      b = bytes[offset++]!;
+      numVal += (b & 127) * mult;
+      if (b < 128) return numVal;
+      mult *= 128;
+    }
+
+    // Fallback to BigInt for 8..10 byte varints
+    let value = BigInt(numVal);
+    for (let shift = 49n; shift < 70n; shift += 7n) {
       const byte = bytes[offset++];
       if (byte === undefined || (shift === 63n && byte > 1)) {
         throw new Error("Invalid protobuf varint");
@@ -673,33 +813,53 @@ function decodeProtobufFields(bytes: Uint8Array): Fields {
     }
     throw new Error("Invalid protobuf varint");
   };
-  while (offset < bytes.length) {
+  while (offset < len) {
     const tag = varint();
     if (typeof tag !== "number") throw new Error("Invalid protobuf field");
     const number = Math.floor(tag / 8);
-    const wire = tag % 8;
+    const wire = tag & 7;
     if (number === 0) throw new Error("Invalid protobuf field");
+    const want = number <= 30 && (wantedMask & (1 << number)) !== 0;
     let value: FieldValue;
     if (wire === 0) {
-      value = varint();
+      const v = varint();
+      if (!want) continue;
+      value = v;
     } else if (wire === 1 || wire === 5 || wire === 2) {
       const length = wire === 2 ? varint() : wire === 1 ? 8 : 4;
-      if (typeof length !== "number" || length > bytes.length - offset) {
+      if (typeof length !== "number" || length > len - offset) {
         throw new Error("Truncated protobuf field");
+      }
+      if (wire !== 2 || !want) {
+        offset += length;
+        continue;
       }
       value = bytes.subarray(offset, offset + length);
       offset += length;
-      if (wire !== 2) continue;
     } else {
       throw new Error("Unsupported protobuf wire type");
     }
-    const entries = result.get(number) ?? [];
-    entries.push(value);
-    result.set(number, entries);
+    let entries = result.get(number);
+    if (entries === undefined) {
+      entries = [value];
+      result.set(number, entries);
+    } else {
+      entries.push(value);
+    }
   }
   return result;
 }
 
+const MASK_GEN_ROOT = 1 << 1;
+const MASK_GEN_DATA = (1 << 3) | (1 << 4) | (1 << 9) | (1 << 17) | (1 << 19) | (1 << 21);
+const MASK_STEP_ROOT = (1 << 1) | (1 << 8) | (1 << 9) | (1 << 24) | (1 << 28);
+const MASK_STEP_MODEL = (1 << 1) | (1 << 8) | (1 << 12);
+const MASK_USAGE = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12);
+const MASK_RETRY = 1 << 2;
+const MASK_TS = (1 << 1) | (1 << 2);
+const MASK_GEN_TS_WRAP = 1 << 4;
+
+const EMPTY_FIELDS: Fields = new Map();
 const pbNum = (f: Fields, k: number) => {
   const e = f.get(k)?.[0];
   return typeof e === "number" ? e : 0;
@@ -708,13 +868,13 @@ const pbBytes = (f: Fields, k: number) => {
   const e = f.get(k)?.[0];
   return e instanceof Uint8Array ? e : undefined;
 };
-const pbNested = (f: Fields, k: number) => {
+const pbNested = (f: Fields, k: number, mask = 0x7fffffff) => {
   const b = pbBytes(f, k);
-  return b === undefined ? new Map<number, FieldValue[]>() : decodeProtobufFields(b);
+  return b === undefined ? EMPTY_FIELDS : decodeProtobufFields(b, mask);
 };
 const pbText = (f: Fields, k: number) => {
   const b = pbBytes(f, k);
-  return b === undefined ? "" : new TextDecoder("utf-8", { fatal: false }).decode(b).trim();
+  return b === undefined ? "" : UTF8_DECODER.decode(b).trim();
 };
 const pbTimestamp = (f: Fields) => {
   const seconds = pbNum(f, 1);
@@ -822,18 +982,19 @@ interface AgMetadata {
 }
 
 function decodeAgMetadata(bytes: Uint8Array, step: boolean): AgMetadata {
-  const root = decodeProtobufFields(bytes);
-  const data = step ? root : pbNested(root, 1);
-  const modelField = step ? pbNested(data, 24) : data;
+  const root = decodeProtobufFields(bytes, step ? MASK_STEP_ROOT : MASK_GEN_ROOT);
+  const data = step ? root : pbNested(root, 1, MASK_GEN_DATA);
+  const modelField = step ? pbNested(data, 24, MASK_STEP_MODEL) : data;
   const usageBytes = pbBytes(data, step ? 9 : 4);
-  const primaryUsage = usageBytes ? decodeProtobufFields(usageBytes.slice()) : undefined;
+  const primaryUsage = usageBytes ? decodeProtobufFields(usageBytes, MASK_USAGE) : undefined;
   const usages: Fields[] = primaryUsage ? [primaryUsage] : [];
   for (const retry of data.get(step ? 28 : 17) ?? []) {
     if (retry instanceof Uint8Array) {
-      const retryUsage = pbBytes(decodeProtobufFields(retry), 2);
-      if (retryUsage) usages.push(decodeProtobufFields(retryUsage.slice()));
+      const retryUsage = pbBytes(decodeProtobufFields(retry, MASK_RETRY), 2);
+      if (retryUsage) usages.push(decodeProtobufFields(retryUsage, MASK_USAGE));
     }
   }
+  const hasUsages = usages.length > 0;
   const names = [pbText(modelField, step ? 12 : 19), pbText(modelField, step ? 8 : 21)].map(
     normalizeAgModelName
   );
@@ -842,9 +1003,11 @@ function decodeAgMetadata(bytes: Uint8Array, step: boolean): AgMetadata {
       names.find(isConcreteAgModel) ?? names.find((n) => n && !/^model[_-]/.test(n)) ?? "",
     modelId:
       pbNum(modelField, step ? 1 : 3) || (primaryUsage ? pbNum(primaryUsage, 1) : 0),
-    timestampMs: step
-      ? (pbTimestamp(pbNested(data, 8)) ?? pbTimestamp(pbNested(data, 1)))
-      : pbTimestamp(pbNested(pbNested(data, 9), 4)),
+    timestampMs: !hasUsages
+      ? null
+      : step
+        ? (pbTimestamp(pbNested(data, 8, MASK_TS)) ?? pbTimestamp(pbNested(data, 1, MASK_TS)))
+        : pbTimestamp(pbNested(pbNested(data, 9, MASK_GEN_TS_WRAP), 4, MASK_TS)),
     usages,
   };
 }
@@ -1015,35 +1178,88 @@ interface CachedJsonl {
 }
 
 const MTIME_SLACK_MS = 36 * 60 * 60 * 1000;
+const MAX_CACHE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000 + MTIME_SLACK_MS;
+const FULL_READ_MAX_BYTES = 32 * 1024 * 1024;
+const STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
+const SCAN_CONCURRENCY = 8;
 
-async function walkFiles(
+interface WalkedFile {
+  filePath: string;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  hasWal?: boolean;
+}
+
+async function runPool<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIdx = 0;
+  const count = Math.min(concurrency, items.length);
+  const runners: Promise<void>[] = new Array(count);
+  for (let i = 0; i < count; i++) {
+    runners[i] = (async () => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= items.length) return;
+        await worker(items[idx]!);
+      }
+    })();
+  }
+  await Promise.all(runners);
+}
+
+function walkFiles(
   root: string,
   ext: string,
-  sinceMs: number
-): Promise<Array<{ filePath: string; size: number; mtimeMs: number; ctimeMs: number }>> {
-  const results: Array<{ filePath: string; size: number; mtimeMs: number; ctimeMs: number }> = [];
+  sinceMs: number,
+  trackWal = false
+): { files: WalkedFile[]; retainedPaths: Set<string> } {
+  const files: WalkedFile[] = [];
+  const retainedPaths = new Set<string>();
+  const cutoffMs = sinceMs - MTIME_SLACK_MS;
+  const retentionCutoffMs = Math.min(cutoffMs, Date.now() - MAX_CACHE_RETENTION_MS);
   const stack: string[] = [root];
+
   while (stack.length > 0) {
     const dir = stack.pop()!;
     let entries: fs.Dirent[];
     try {
-      entries = await fsp.readdir(dir, { withFileTypes: true });
+      entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
       continue;
     }
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
+    let walSet: Set<string> | null = null;
+    if (trackWal) {
+      for (let i = 0; i < entries.length; i++) {
+        const name = entries[i]!.name;
+        if (name.endsWith("-wal")) {
+          if (!walSet) walSet = new Set();
+          walSet.add(name);
+        }
+      }
+    }
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
       if (entry.isDirectory()) {
-        stack.push(full);
+        stack.push(path.join(dir, entry.name));
       } else if (entry.isFile() && entry.name.endsWith(ext)) {
+        const full = path.join(dir, entry.name);
         try {
-          const st = await fsp.stat(full);
-          if (st.mtimeMs >= sinceMs - MTIME_SLACK_MS) {
-            results.push({
+          const st = fs.statSync(full);
+          if (st.mtimeMs >= retentionCutoffMs) {
+            retainedPaths.add(full);
+          }
+          if (st.mtimeMs >= cutoffMs) {
+            files.push({
               filePath: full,
               size: st.size,
               mtimeMs: st.mtimeMs,
               ctimeMs: st.ctimeMs,
+              hasWal: walSet !== null && walSet.has(`${entry.name}-wal`),
             });
           }
         } catch {
@@ -1052,25 +1268,125 @@ async function walkFiles(
       }
     }
   }
-  return results;
+  return { files, retainedPaths };
+}
+
+function scanBufferWithNeedles(
+  buf: Buffer,
+  needles: readonly Buffer[],
+  parse: (line: string) => readonly UsageRecord[],
+  out: UsageRecord[]
+): void {
+  const len = buf.length;
+  if (len === 0) return;
+
+  if (needles.length === 1) {
+    const needle = needles[0]!;
+    const nLen = needle.length;
+    let pos = 0;
+    while (pos < len) {
+      const hit = buf.indexOf(needle, pos);
+      if (hit === -1) break;
+      const lineStart = hit > 0 ? buf.lastIndexOf(0x0a, hit - 1) + 1 : 0;
+      let lineEnd = buf.indexOf(0x0a, hit + nLen);
+      if (lineEnd === -1) lineEnd = len;
+      const trimEnd = lineEnd > lineStart && buf[lineEnd - 1] === 0x0d ? lineEnd - 1 : lineEnd;
+      if (trimEnd > lineStart) {
+        const parsed = parse(buf.toString("utf8", lineStart, trimEnd));
+        for (let i = 0; i < parsed.length; i++) out.push(parsed[i]!);
+      }
+      pos = lineEnd + 1;
+    }
+    return;
+  }
+
+  const nCount = needles.length;
+  const nextHits = new Int32Array(nCount);
+  for (let k = 0; k < nCount; k++) {
+    nextHits[k] = buf.indexOf(needles[k]!, 0);
+  }
+
+  let pos = 0;
+  while (pos < len) {
+    let minHit = -1;
+    let minIdx = -1;
+    for (let k = 0; k < nCount; k++) {
+      const h = nextHits[k]!;
+      if (h !== -1 && (minHit === -1 || h < minHit)) {
+        minHit = h;
+        minIdx = k;
+      }
+    }
+    if (minHit === -1) break;
+
+    const lineStart = minHit > 0 ? buf.lastIndexOf(0x0a, minHit - 1) + 1 : 0;
+    let lineEnd = buf.indexOf(0x0a, minHit + needles[minIdx]!.length);
+    if (lineEnd === -1) lineEnd = len;
+    const trimEnd = lineEnd > lineStart && buf[lineEnd - 1] === 0x0d ? lineEnd - 1 : lineEnd;
+    if (trimEnd > lineStart) {
+      const parsed = parse(buf.toString("utf8", lineStart, trimEnd));
+      for (let i = 0; i < parsed.length; i++) out.push(parsed[i]!);
+    }
+    pos = lineEnd + 1;
+    for (let k = 0; k < nCount; k++) {
+      const h = nextHits[k]!;
+      if (h !== -1 && h < pos) {
+        nextHits[k] = pos < len ? buf.indexOf(needles[k]!, pos) : -1;
+      }
+    }
+  }
 }
 
 async function scanJsonlFile(
   filePath: string,
+  fileSize: number,
+  needles: readonly Buffer[],
   parse: (line: string) => readonly UsageRecord[]
 ): Promise<UsageRecord[]> {
   const records: UsageRecord[] = [];
-  const stream = fs.createReadStream(filePath, { encoding: "utf8" });
-  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  if (fileSize <= FULL_READ_MAX_BYTES) {
+    const buf = await fsp.readFile(filePath);
+    scanBufferWithNeedles(buf, needles, parse, records);
+    return records;
+  }
+
+  // Stream very large JSONL files (> 32 MB) in 4 MB chunks, copying only boundary-spanning lines
+  const fh = await fsp.open(filePath, "r");
   try {
-    for await (const line of rl) {
-      if (line.length === 0) continue;
-      const parsed = parse(line);
-      for (const r of parsed) records.push(r);
+    const chunkBuf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+    let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    while (true) {
+      const { bytesRead } = await fh.read(chunkBuf, 0, STREAM_CHUNK_BYTES, null);
+      if (bytesRead === 0) break;
+      const slice = chunkBuf.subarray(0, bytesRead);
+      let scanStart = 0;
+      if (carry.length > 0) {
+        const firstNl = slice.indexOf(0x0a);
+        if (firstNl === -1) {
+          carry = Buffer.concat([carry, slice]);
+          continue;
+        }
+        scanBufferWithNeedles(Buffer.concat([carry, slice.subarray(0, firstNl + 1)]), needles, parse, records);
+        carry = Buffer.alloc(0);
+        scanStart = firstNl + 1;
+      }
+      if (scanStart < bytesRead) {
+        const lastNl = slice.lastIndexOf(0x0a);
+        if (lastNl < scanStart) {
+          carry = Buffer.from(slice.subarray(scanStart));
+        } else {
+          scanBufferWithNeedles(slice.subarray(scanStart, lastNl + 1), needles, parse, records);
+          if (lastNl + 1 < bytesRead) {
+            carry = Buffer.from(slice.subarray(lastNl + 1));
+          }
+        }
+      }
+    }
+    if (carry.length > 0) {
+      scanBufferWithNeedles(carry, needles, parse, records);
     }
   } finally {
-    rl.close();
-    stream.destroy();
+    await fh.close();
   }
   return records;
 }
@@ -1110,56 +1426,146 @@ export function defaultUsageScanRoots(): UsageScanRoots {
   };
 }
 
+const DISK_CACHE_VERSION = 1;
+
+interface PersistedScanCache {
+  version: number;
+  jsonl: Record<string, CachedJsonl>;
+  agy: Record<string, AgDbCacheEntry>;
+}
+
 export class LocalUsageScanner {
   private readonly jsonlCache = new Map<string, CachedJsonl>();
   private readonly agyCache = new Map<string, AgDbCacheEntry>();
   private readonly roots: UsageScanRoots;
+  private readonly cachePath: string | null;
+  private diskCacheLoaded = false;
+  private dirty = false;
+  private saveInflight: Promise<void> | null = null;
 
-  constructor(roots: UsageScanRoots = defaultUsageScanRoots()) {
+  constructor(roots: UsageScanRoots = defaultUsageScanRoots(), options?: { cachePath?: string }) {
     this.roots = roots;
+    this.cachePath = options?.cachePath ?? null;
+  }
+
+  private async ensureDiskCacheLoaded(): Promise<void> {
+    if (this.diskCacheLoaded || !this.cachePath) return;
+    this.diskCacheLoaded = true;
+    try {
+      const raw = await fsp.readFile(this.cachePath, "utf8");
+      const parsed = JSON.parse(raw) as Partial<PersistedScanCache>;
+      if (parsed.version !== DISK_CACHE_VERSION) return;
+      if (parsed.jsonl && typeof parsed.jsonl === "object") {
+        for (const [k, v] of Object.entries(parsed.jsonl)) {
+          if (v && typeof v.fingerprint === "string" && Array.isArray(v.records)) {
+            this.jsonlCache.set(k, v);
+          }
+        }
+      }
+      if (parsed.agy && typeof parsed.agy === "object") {
+        for (const [k, v] of Object.entries(parsed.agy)) {
+          if (v && typeof v.fingerprint === "string" && Array.isArray(v.records)) {
+            this.agyCache.set(k, v);
+          }
+        }
+      }
+    } catch {
+      // Cache miss or corrupt; rebuild cleanly
+    }
+  }
+
+  private scheduleDiskCacheSave(): void {
+    if (!this.cachePath || !this.dirty || this.saveInflight) return;
+    const targetPath = this.cachePath;
+    this.dirty = false;
+    const payload: PersistedScanCache = {
+      version: DISK_CACHE_VERSION,
+      jsonl: Object.fromEntries(this.jsonlCache),
+      agy: Object.fromEntries(this.agyCache),
+    };
+    this.saveInflight = (async () => {
+      try {
+        await fsp.mkdir(path.dirname(targetPath), { recursive: true });
+        const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+        await fsp.writeFile(tmpPath, JSON.stringify(payload), "utf8");
+        await fsp.rename(tmpPath, targetPath);
+      } catch {
+        // Best-effort cache persistence
+      } finally {
+        this.saveInflight = null;
+        if (this.dirty) this.scheduleDiskCacheSave();
+      }
+    })();
+  }
+
+  async flushCache(): Promise<void> {
+    this.scheduleDiskCacheSave();
+    if (this.saveInflight) await this.saveInflight;
   }
 
   async scanSince(sinceMs: number): Promise<UsageRecord[]> {
+    await this.ensureDiskCacheLoaded();
     const [claude, codex, pi, agy] = await Promise.all([
-      this.scanJsonlRoot(this.roots.claudeProjectsDir, sinceMs, () => parseClaudeLine),
-      this.scanJsonlRoot(this.roots.codexSessionsDir, sinceMs, () => {
+      this.scanJsonlRoot(this.roots.claudeProjectsDir, sinceMs, CLAUDE_NEEDLES, () => parseClaudeLine),
+      this.scanJsonlRoot(this.roots.codexSessionsDir, sinceMs, CODEX_NEEDLES, () => {
         const state = initialCodexScanState();
         return (line) => parseCodexLine(line, state);
       }),
-      this.scanJsonlRoot(this.roots.piSessionsDir, sinceMs, () => {
+      this.scanJsonlRoot(this.roots.piSessionsDir, sinceMs, PI_NEEDLES, () => {
         const state: PiScanState = { sessionId: "" };
         return (line) => parsePiLine(line, state);
       }),
       this.scanAntigravity(sinceMs),
     ]);
+    this.scheduleDiskCacheSave();
     return [...claude, ...codex, ...pi, ...agy];
   }
 
   private async scanJsonlRoot(
     root: string | undefined,
     sinceMs: number,
+    needles: readonly Buffer[],
     makeParser: () => (line: string) => readonly UsageRecord[]
   ): Promise<UsageRecord[]> {
     if (!root) return [];
-    const files = await walkFiles(root, ".jsonl", sinceMs);
-    const seen = new Set(files.map((f) => f.filePath));
+    const { files, retainedPaths } = walkFiles(root, ".jsonl", sinceMs);
     const prefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
     for (const cachedPath of this.jsonlCache.keys()) {
-      if (cachedPath.startsWith(prefix) && !seen.has(cachedPath)) {
+      if (cachedPath.startsWith(prefix) && !retainedPaths.has(cachedPath)) {
         this.jsonlCache.delete(cachedPath);
+        this.dirty = true;
       }
     }
-    const out: UsageRecord[] = [];
-    for (const f of files) {
+    const perFile: Array<UsageRecord[] | undefined> = new Array(files.length);
+    const toScan: Array<{ idx: number; file: WalkedFile; fp: string }> = [];
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i]!;
       const fp = `${f.size}:${f.mtimeMs}`;
       const cached = this.jsonlCache.get(f.filePath);
       if (cached && cached.fingerprint === fp) {
-        for (const r of cached.records) if (r.timestampMs >= sinceMs) out.push(r);
-        continue;
+        perFile[i] = cached.records;
+      } else {
+        toScan.push({ idx: i, file: f, fp });
       }
-      const records = await scanJsonlFile(f.filePath, makeParser());
-      this.jsonlCache.set(f.filePath, { fingerprint: fp, records });
-      for (const r of records) if (r.timestampMs >= sinceMs) out.push(r);
+    }
+    await runPool(toScan, SCAN_CONCURRENCY, async ({ idx, file, fp }) => {
+      try {
+        const records = await scanJsonlFile(file.filePath, file.size, needles, makeParser());
+        this.jsonlCache.set(file.filePath, { fingerprint: fp, records });
+        this.dirty = true;
+        perFile[idx] = records;
+      } catch {
+        // Ignore vanished or unreadable file
+      }
+    });
+    const out: UsageRecord[] = [];
+    for (let i = 0; i < perFile.length; i++) {
+      const recs = perFile[i];
+      if (!recs) continue;
+      for (let j = 0; j < recs.length; j++) {
+        const r = recs[j]!;
+        if (r.timestampMs >= sinceMs) out.push(r);
+      }
     }
     return out;
   }
@@ -1168,30 +1574,49 @@ export class LocalUsageScanner {
     if (!this.roots.antigravityConversationsDir) return [];
     const DatabaseSync = await loadDatabaseSync();
     if (!DatabaseSync) return [];
-    const files = await walkFiles(this.roots.antigravityConversationsDir, ".db", sinceMs);
-    const seen = new Set(files.map((f) => f.filePath));
+    const { files, retainedPaths } = walkFiles(
+      this.roots.antigravityConversationsDir,
+      ".db",
+      sinceMs,
+      true
+    );
     for (const cachedPath of this.agyCache.keys()) {
-      if (!seen.has(cachedPath)) this.agyCache.delete(cachedPath);
+      if (!retainedPaths.has(cachedPath)) {
+        this.agyCache.delete(cachedPath);
+        this.dirty = true;
+      }
     }
+
     const out: UsageRecord[] = [];
-    for (const f of files) {
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i]!;
       let walPart = "-";
-      try {
-        const walStat = await fsp.stat(`${f.filePath}-wal`);
-        walPart = `${walStat.size}:${walStat.mtimeMs}:${walStat.ctimeMs}`;
-      } catch {
-        // No WAL file
+      if (f.hasWal) {
+        try {
+          const walStat = fs.statSync(`${f.filePath}-wal`);
+          walPart = `${walStat.size}:${walStat.mtimeMs}:${walStat.ctimeMs}`;
+        } catch {
+          // WAL disappeared
+        }
       }
       const fp = `${f.size}:${f.mtimeMs}:${f.ctimeMs}/${walPart}`;
       const cached = this.agyCache.get(f.filePath);
       if (cached && cached.fingerprint === fp) {
-        for (const r of cached.records) if (r.timestampMs >= sinceMs) out.push(r);
+        const recs = cached.records;
+        for (let j = 0; j < recs.length; j++) {
+          const r = recs[j]!;
+          if (r.timestampMs >= sinceMs) out.push(r);
+        }
         continue;
       }
       try {
         const records = readAntigravityDb(DatabaseSync, f.filePath, f.mtimeMs);
         this.agyCache.set(f.filePath, { fingerprint: fp, records });
-        for (const r of records) if (r.timestampMs >= sinceMs) out.push(r);
+        this.dirty = true;
+        for (let j = 0; j < records.length; j++) {
+          const r = records[j]!;
+          if (r.timestampMs >= sinceMs) out.push(r);
+        }
       } catch {
         // Skip locked or unreadable DB
       }

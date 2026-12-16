@@ -900,22 +900,54 @@ interface ProviderFetchOutcome {
   entries: BankedResetEntry[];
 }
 
+let claudeCredCache: {
+  path: string;
+  mtimeMs: number;
+  size: number;
+  result: { accountKey: string | null; token: string | null; hasFile: boolean };
+} | null = null;
+
 function readClaudeIdentityAndToken(): { accountKey: string | null; token: string | null; hasFile: boolean } {
   if (process.platform === "darwin") return { accountKey: null, token: null, hasFile: false };
   const claudeDir = process.env.CLAUDE_CONFIG_DIR?.trim()
     ? expandHome(process.env.CLAUDE_CONFIG_DIR.trim())
     : path.join(os.homedir(), ".claude");
   const credsPath = path.join(claudeDir, ".credentials.json");
-  if (!fs.existsSync(credsPath)) return { accountKey: null, token: null, hasFile: false };
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(credsPath);
+  } catch {
+    claudeCredCache = null;
+    return { accountKey: null, token: null, hasFile: false };
+  }
+  if (
+    claudeCredCache &&
+    claudeCredCache.path === credsPath &&
+    claudeCredCache.mtimeMs === st.mtimeMs &&
+    claudeCredCache.size === st.size
+  ) {
+    return claudeCredCache.result;
+  }
   try {
     const raw = fs.readFileSync(credsPath, "utf8");
     const creds = JSON.parse(raw) as { claudeAiOauth?: { accessToken?: string } };
     const token = creds.claudeAiOauth?.accessToken?.trim() || null;
-    return { accountKey: token ? hashIdentity(`claude:${token}`) : null, token, hasFile: true };
+    const result = { accountKey: token ? hashIdentity(`claude:${token}`) : null, token, hasFile: true };
+    claudeCredCache = { path: credsPath, mtimeMs: st.mtimeMs, size: st.size, result };
+    return result;
   } catch {
-    return { accountKey: null, token: null, hasFile: true };
+    const result = { accountKey: null, token: null, hasFile: true };
+    claudeCredCache = { path: credsPath, mtimeMs: st.mtimeMs, size: st.size, result };
+    return result;
   }
 }
+
+let codexAuthCache: {
+  path: string;
+  mtimeMs: number;
+  size: number;
+  result: { accountKey: string | null; token: string | null; accountId: string | null; hasFile: boolean };
+} | null = null;
 
 function readCodexIdentityAndToken(): {
   accountKey: string | null;
@@ -927,7 +959,21 @@ function readCodexIdentityAndToken(): {
     ? expandHome(process.env.CODEX_HOME.trim())
     : path.join(os.homedir(), ".codex");
   const authPath = path.join(codexDir, "auth.json");
-  if (!fs.existsSync(authPath)) return { accountKey: null, token: null, accountId: null, hasFile: false };
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(authPath);
+  } catch {
+    codexAuthCache = null;
+    return { accountKey: null, token: null, accountId: null, hasFile: false };
+  }
+  if (
+    codexAuthCache &&
+    codexAuthCache.path === authPath &&
+    codexAuthCache.mtimeMs === st.mtimeMs &&
+    codexAuthCache.size === st.size
+  ) {
+    return codexAuthCache.result;
+  }
   try {
     const raw = fs.readFileSync(authPath, "utf8");
     const auth = JSON.parse(raw) as {
@@ -936,9 +982,13 @@ function readCodexIdentityAndToken(): {
     const token = auth.tokens?.access_token?.trim() || null;
     const accountId = auth.tokens?.account_id?.trim() || null;
     const idSeed = accountId ? `codex:acct:${accountId}` : token ? `codex:tok:${token}` : null;
-    return { accountKey: idSeed ? hashIdentity(idSeed) : null, token, accountId, hasFile: true };
+    const result = { accountKey: idSeed ? hashIdentity(idSeed) : null, token, accountId, hasFile: true };
+    codexAuthCache = { path: authPath, mtimeMs: st.mtimeMs, size: st.size, result };
+    return result;
   } catch {
-    return { accountKey: null, token: null, accountId: null, hasFile: true };
+    const result = { accountKey: null, token: null, accountId: null, hasFile: true };
+    codexAuthCache = { path: authPath, mtimeMs: st.mtimeMs, size: st.size, result };
+    return result;
   }
 }
 
