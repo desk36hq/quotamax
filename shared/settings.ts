@@ -27,5 +27,6 @@ export const advisorSettings = defineSettings({
     hiddenPools: z.array(z.string()).default([]),
     colorTheme: z.enum(COLOR_THEMES).default("standard").catch("standard"),
     pixelStyle: z.boolean().default(false),
+    autoResumeOnLimit: z.boolean().default(true),
   }),
 });

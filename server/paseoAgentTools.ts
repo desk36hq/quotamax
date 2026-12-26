@@ -12,6 +12,7 @@ import { type AgentToolDefinition, defineAgentTool } from "@getpaseo/plugin/serv
 import { z } from "zod";
 import type { PoolStatus, QuotaAdvisorSnapshot, TaskTier } from "../shared/types";
 import type { QuotaAdvisorService } from "./advisor";
+import { formatResumeCronUtc, matchPoolsForAgent } from "./autoResumeCore";
 import { stickBreakevenTurns } from "./peakHours";
 
 function fmtDur(hours: number | null | undefined): string | null {
@@ -37,6 +38,12 @@ function summarizePoolLine(p: PoolStatus): string {
   }
   if (p.short) {
     parts.push(fmtWindow("5h", p.short.usedPct, p.short.remainingHours));
+    if (p.short.usedPct >= 80) {
+      const cron = formatResumeCronUtc(p.short.resetsAt, 5);
+      if (cron) {
+        parts.push(`resume cron UTC "${cron}"`);
+      }
+    }
   }
   if (p.peak) {
     parts.push(p.peak.badgeLabel);
@@ -48,39 +55,6 @@ function summarizePoolLine(p: PoolStatus): string {
     parts.push(`${total} banked ${total === 1 ? "reset" : "resets"}`);
   }
   return parts.join(" | ");
-}
-
-function matchPoolsForAgent(
-  snapshot: QuotaAdvisorSnapshot,
-  provider: string,
-  modelId: string | null
-): PoolStatus[] {
-  const tracked = snapshot.pools.filter((p) => p.tracked);
-  const direct = tracked.filter((p) => p.paseoProvider === provider);
-  if (direct.length <= 1 || !modelId) return direct;
-
-  // Narrow multi-pool providers (e.g. antigravity:gemini vs antigravity:3p, or pi -> glm/alibaba/minimax)
-  const lower = modelId.toLowerCase();
-  if (provider === "antigravity") {
-    const isGemini = lower.includes("gemini");
-    const hit = direct.find((p) => p.pool === (isGemini ? "antigravity:gemini" : "antigravity:3p"));
-    if (hit) return [hit];
-  }
-  if (provider === "pi") {
-    if (lower.includes("glm") || lower.includes("zai")) {
-      const hit = direct.find((p) => p.pool === "glm");
-      if (hit) return [hit];
-    }
-    if (lower.includes("qwen") || lower.includes("alibaba") || lower.includes("bailian")) {
-      const hit = direct.find((p) => p.pool === "alibaba");
-      if (hit) return [hit];
-    }
-    if (lower.includes("minimax")) {
-      const hit = direct.find((p) => p.pool === "minimax");
-      if (hit) return [hit];
-    }
-  }
-  return direct;
 }
 
 export function createQuotaMaxAgentTools(service: QuotaAdvisorService): AgentToolDefinition[] {

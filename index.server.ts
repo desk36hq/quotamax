@@ -11,6 +11,11 @@ import {
 } from "./server/alibabaUsage";
 import { CostEstimatorService } from "./server/costEstimator";
 import { createQuotaMaxAgentTools } from "./server/paseoAgentTools";
+import {
+  AUTO_RESUME_SYSTEM_PROMPT,
+  createPaseoAutoResume,
+  supportsAppendSystemPrompt,
+} from "./server/paseoAutoResume";
 import { getSkillStatus, setSkillVariant } from "./server/paseoSkillInstaller";
 import {
   addBankedResetRpc,
@@ -49,7 +54,7 @@ export default function contribute(server: PluginServerContext) {
     if (state.status === "ready") {
       return state.values;
     }
-    return { aaApiKey: "", recalibrateOnSync: true };
+    return { aaApiKey: "", recalibrateOnSync: true, autoResumeOnLimit: true };
   };
 
   // Paseo keeps its synced catalog and price cache where QuotaMax always has.
@@ -67,13 +72,38 @@ export default function contribute(server: PluginServerContext) {
     ratesCachePath: path.join(dataDir, "litellm-rates-cache.json"),
   });
 
+  const autoResume = createPaseoAutoResume({
+    server,
+    service,
+    dataDir,
+    isEnabled: async () => (await readSettings()).autoResumeOnLimit !== false,
+  });
+
   // Expose live QuotaMax tools natively to every interactive Paseo agent & subagent
   const agentTools = createQuotaMaxAgentTools(service);
   const stopAgentHook = server.addHook("agent.open.before", async ({ request }) => {
     if (request.purpose !== "interactive") return;
+    const autoResumeEnabled = (await readSettings()).autoResumeOnLimit !== false;
+    const shouldAppendPrompt =
+      autoResumeEnabled &&
+      supportsAppendSystemPrompt(
+        request as {
+          purpose: string;
+          background?: boolean;
+          capabilities?: { appendSystemPrompt?: boolean };
+        }
+      );
     return {
       ...request,
       tools: [...request.tools, ...agentTools],
+      ...(shouldAppendPrompt
+        ? {
+            appendSystemPrompt: [
+              ...(request.appendSystemPrompt ?? []),
+              AUTO_RESUME_SYSTEM_PROMPT,
+            ],
+          }
+        : {}),
     };
   });
 
@@ -131,6 +161,7 @@ export default function contribute(server: PluginServerContext) {
 
   return () => {
     stopAgentHook();
+    autoResume.stop();
     void stopSettingsSub();
     service.stop();
   };

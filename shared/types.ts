@@ -50,6 +50,7 @@ export interface AdvisorSettingsValues {
   hiddenPools?: string[];
   colorTheme?: ColorThemeId;
   pixelStyle?: boolean;
+  autoResumeOnLimit?: boolean;
 }
 
 export interface WindowStats {
