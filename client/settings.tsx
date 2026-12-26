@@ -607,6 +607,22 @@ export function QuotaAdvisorSettings({ theme }: PluginSurfaceProps) {
           </View>
 
           <View style={rowStyle}>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                Auto-resume on 5h limit
+              </Text>
+              <Text style={muted}>
+                Automatically queue and resume agents whose turn fails on a 5-hour quota limit once the window resets.
+              </Text>
+            </View>
+            <Switch
+              value={values.autoResumeOnLimit}
+              disabled={settings.saving}
+              onValueChange={(autoResumeOnLimit) => patchSettings({ autoResumeOnLimit })}
+            />
+          </View>
+
+          <View style={rowStyle}>
             <View style={{ flex: 1, minWidth: 160, gap: 2 }}>
               <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
                 Cached-context stick threshold
